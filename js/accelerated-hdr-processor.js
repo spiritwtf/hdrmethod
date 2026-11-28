@@ -1,6 +1,6 @@
 import { getFFmpeg } from "./ffmpeg.js";
-import { getHDR10OutputDimensions, verifyHDR10Output } from "./hdr-processor.js";
-import { createGPUHDRPipeline, HDR10GPUUnavailableError } from "./gpu-hdr.js";
+import { verifyHDR10Output } from "./hdr-processor.js";
+import { createGPUHDRPipeline } from "./gpu-hdr.js";
 
 const MEDIABUNNY_URL =
   "https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/dist/bundles/mediabunny.min.mjs";
@@ -19,13 +19,10 @@ function throwIfAborted(signal) {
   if (signal?.aborted) throw new Error("GPU conversion was canceled.");
 }
 
-function bitrateForVideo(metadata, outputDimensions) {
+function bitrateForVideo(metadata) {
+  if (metadata.bitrate > 0) return Math.min(Math.max(metadata.bitrate * 1.5, 1_000_000), 80_000_000);
   const fps = metadata.frameRate || 30;
-  const scaleRatio = (outputDimensions.width * outputDimensions.height) / (metadata.width * metadata.height);
-  if (metadata.bitrate > 0) {
-    return Math.min(Math.max(metadata.bitrate * scaleRatio * 1.5, 1_000_000), 80_000_000);
-  }
-  const estimated = outputDimensions.width * outputDimensions.height * fps * 0.12;
+  const estimated = (metadata.width || 1920) * (metadata.height || 1080) * fps * 0.12;
   return Math.min(Math.max(estimated, 1_000_000), 80_000_000);
 }
 
@@ -107,95 +104,73 @@ export async function processHDR10Accelerated({
 }) {
   if (signal?.aborted) throw new Error("GPU conversion was canceled.");
   if (fileSize > MAX_ACCELERATED_INPUT_BYTES) {
-    throw new HDR10GPUUnavailableError("GPU conversion is limited to 512 MiB to avoid excessive browser memory use.");
+    throw new Error("GPU conversion is limited to 512 MiB to avoid excessive browser memory use.");
   }
   if (!("gpu" in navigator) || !("VideoEncoder" in globalThis) || !("VideoDecoder" in globalThis)) {
-    throw new HDR10GPUUnavailableError("This browser does not support WebGPU and WebCodecs.");
+    throw new Error("This browser does not support WebGPU and WebCodecs.");
   }
 
   onStatus("Checking browser HEVC Main 10 encoder support");
-  const outputDimensions = getHDR10OutputDimensions(metadata);
-  const { frameRate } = metadata;
-  const bitrate = bitrateForVideo(metadata, outputDimensions);
+  const { Input, ALL_FORMATS, BlobSource, Output, Mp4OutputFormat, BufferTarget, Conversion } =
+    await import(MEDIABUNNY_URL);
+  throwIfAborted(signal);
+  const { width, height, frameRate } = metadata;
+  const bitrate = bitrateForVideo(metadata);
+  const gpu = await createGPUHDRPipeline({ width, height, bitrate, frameRate, intensity });
+  if (signal?.aborted) {
+    gpu.dispose();
+    throw new Error("GPU conversion was canceled.");
+  }
   let input = null;
   let target = null;
   let output = null;
-  let gpu = null;
   let conversion;
   let abortListener = null;
   let succeeded = false;
   let ffmpeg = null;
 
   try {
-    gpu = await createGPUHDRPipeline({
-      width: outputDimensions.width,
-      height: outputDimensions.height,
-      bitrate,
-      frameRate,
-      intensity,
-    });
+    input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
+    target = new BufferTarget();
+    output = new Output({ format: new Mp4OutputFormat(), target });
+    const videoTracks = await input.getVideoTracks();
     throwIfAborted(signal);
-    let mediaBunny;
-    try {
-      mediaBunny = await import(MEDIABUNNY_URL);
-    } catch (error) {
-      throw new HDR10GPUUnavailableError(`The browser GPU conversion library could not load: ${error.message}`);
+    const primaryVideo = await input.getPrimaryVideoTrack();
+    if (!primaryVideo) {
+      throw new Error("The browser cannot decode this input with WebCodecs.");
     }
+    const canDecode = await primaryVideo.canDecode();
     throwIfAborted(signal);
-    const { Input, ALL_FORMATS, BlobSource, Output, Mp4OutputFormat, BufferTarget, Conversion } = mediaBunny;
-    let primaryVideo;
-    try {
-      input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) });
-      target = new BufferTarget();
-      output = new Output({ format: new Mp4OutputFormat(), target });
-      const videoTracks = await input.getVideoTracks();
-      throwIfAborted(signal);
-      primaryVideo = await input.getPrimaryVideoTrack();
-      if (!primaryVideo) {
-        throw new HDR10GPUUnavailableError("The browser cannot decode this input with WebCodecs.");
-      }
-      const canDecode = await primaryVideo.canDecode();
-      throwIfAborted(signal);
-      if (!canDecode) throw new HDR10GPUUnavailableError("The browser cannot decode this input with WebCodecs.");
-      if (!videoTracks.includes(primaryVideo)) {
-        throw new HDR10GPUUnavailableError("The primary video track could not be selected for GPU processing.");
-      }
+    if (!canDecode) throw new Error("The browser cannot decode this input with WebCodecs.");
+    if (!videoTracks.includes(primaryVideo)) {
+      throw new Error("The primary video track could not be selected for GPU processing.");
+    }
 
-      const videoOptions = {
-        codec: "hevc",
-        fullCodecString: gpu.codecString,
-        width: outputDimensions.width,
-        height: outputDimensions.height,
-        fit: "contain",
-        bitrate,
-        forceTranscode: true,
-        hardwareAcceleration: "prefer-hardware",
-        allowTransformationMetadata: false,
-        process: (sample) => gpu.processFrame(sample),
-      };
-      conversion = await Conversion.init({
-        input,
-        output,
-        tracks: "all",
-        video: (track) => track === primaryVideo ? videoOptions : { discard: true },
-        showWarnings: false,
-      });
-    } catch (error) {
-      if (signal?.aborted) throw new Error("GPU conversion was canceled.");
-      if (error instanceof HDR10GPUUnavailableError) throw error;
-      throw new HDR10GPUUnavailableError(`The browser GPU conversion could not be initialized: ${error.message}`);
-    }
+    const videoOptions = {
+      codec: "hevc",
+      fullCodecString: gpu.codecString,
+      bitrate,
+      forceTranscode: true,
+      hardwareAcceleration: "prefer-hardware",
+      allowTransformationMetadata: false,
+      process: (sample) => gpu.processFrame(sample),
+    };
+    conversion = await Conversion.init({
+      input,
+      output,
+      tracks: "all",
+      video: (track) => track === primaryVideo ? videoOptions : { discard: true },
+      showWarnings: false,
+    });
     if (!conversion.isValid) {
       const reasons = conversion.discardedTracks
         .map((track) => track.reason)
         .filter(Boolean)
         .join("; ");
-      throw new HDR10GPUUnavailableError(
-        `The browser conversion cannot preserve all required media tracks.${reasons ? ` ${reasons}` : ""}`,
-      );
+      throw new Error(`The browser conversion cannot preserve all required media tracks.${reasons ? ` ${reasons}` : ""}`);
     }
     const discardedAudio = conversion.discardedTracks.some((track) => track.track?.type === "audio");
-    if (discardedAudio) throw new HDR10GPUUnavailableError("The browser conversion would discard the source audio.");
+    if (discardedAudio) throw new Error("The browser conversion would discard the source audio.");
 
     activeConversion = conversion;
     activeCancelPromise = null;
@@ -209,15 +184,10 @@ export async function processHDR10Accelerated({
     if (signal?.aborted) abortListener();
     conversion.onProgress = (ratio) => onProgress({ ratio });
     onStatus("Processing video with WebGPU and HEVC Main 10");
-    try {
-      await conversion.execute();
-    } catch (error) {
-      if (signal?.aborted) throw new Error("GPU conversion was canceled.");
-      throw new HDR10GPUUnavailableError(`The browser GPU encoder could not process this video: ${error.message}`);
-    }
+    await conversion.execute();
     if (signal?.aborted) throw new Error("GPU conversion was canceled.");
     if (!(target.buffer instanceof ArrayBuffer) || target.buffer.byteLength === 0) {
-      throw new HDR10GPUUnavailableError("The browser encoder produced an empty MP4.");
+      throw new Error("The browser encoder produced an empty MP4.");
     }
 
     onStatus("Verifying 10-bit HEVC and HDR color metadata");
@@ -225,12 +195,7 @@ export async function processHDR10Accelerated({
     await deleteIfPresent(ffmpeg, GPU_INPUT_NAME);
     await deleteIfPresent(ffmpeg, outputName);
     await ffmpeg.writeFile(GPU_INPUT_NAME, new Uint8Array(target.buffer));
-    let result;
-    try {
-      result = await remuxAndVerify(ffmpeg, GPU_INPUT_NAME, outputName, metadata, onProgress);
-    } catch (error) {
-      throw new HDR10GPUUnavailableError(`The GPU output could not be finalized: ${error.message}`);
-    }
+    const result = await remuxAndVerify(ffmpeg, GPU_INPUT_NAME, outputName, metadata, onProgress);
     succeeded = true;
     return result;
   } finally {
@@ -245,16 +210,12 @@ export async function processHDR10Accelerated({
     activeConversion = null;
     activeCancelPromise = null;
     if (input) input.dispose();
-    if (gpu) gpu.dispose();
+    gpu.dispose();
     if (ffmpeg) {
       await deleteIfPresent(ffmpeg, GPU_INPUT_NAME);
       if (!succeeded) await deleteIfPresent(ffmpeg, outputName);
     }
   }
-}
-
-export function isHDR10AccelerationUnavailable(error) {
-  return error instanceof HDR10GPUUnavailableError;
 }
 
 export async function cancelHDRAcceleration() {

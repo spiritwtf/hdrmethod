@@ -17,13 +17,6 @@ const HEVC_MAIN10_LEVELS = [
   { idc: 186, maxPictureSize: 35651584, maxSamplesPerSecond: 4278190080, maxBitrate: 160000000 },
 ];
 
-export class HDR10GPUUnavailableError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "HDR10GPUUnavailableError";
-  }
-}
-
 const SHADER = `
 struct Params {
   width: u32,
@@ -154,69 +147,49 @@ function hevcMain10CodecString(width, height, bitrate, frameRate) {
     && bitrate <= candidate.maxBitrate,
   );
   if (!level) {
-    throw new HDR10GPUUnavailableError("The source exceeds this browser's HEVC Main 10 encoder limits.");
+    throw new Error("The source exceeds the supported HEVC Main 10 level limits.");
   }
   return `hvc1.2.4.L${level.idc}.B0`;
 }
 
 async function createGPUContext(width, height, bitrate, frameRate) {
   if (!("gpu" in navigator) || !("VideoEncoder" in globalThis) || !("VideoDecoder" in globalThis)) {
-    throw new HDR10GPUUnavailableError("WebGPU or WebCodecs is unavailable.");
+    throw new Error("WebGPU or WebCodecs is unavailable.");
   }
 
   const codecString = hevcMain10CodecString(width, height, bitrate, frameRate);
   const framerate = frameRate || 30;
-  let adapter;
-  try {
-    adapter = await navigator.gpu.requestAdapter();
-  } catch (error) {
-    throw new HDR10GPUUnavailableError(`WebGPU could not find an adapter: ${error.message}`);
-  }
-  if (!adapter) throw new HDR10GPUUnavailableError("No compatible WebGPU adapter is available.");
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error("No compatible WebGPU adapter is available.");
   if (width > adapter.limits.maxTextureDimension2D || height > adapter.limits.maxTextureDimension2D) {
-    throw new HDR10GPUUnavailableError("The video dimensions exceed this GPU's texture limit.");
+    throw new Error("The video dimensions exceed this GPU's texture limit.");
   }
   const readbackSize = align(width * 8, READBACK_ALIGNMENT) * height;
   if (readbackSize > Math.min(adapter.limits.maxBufferSize, MAX_GPU_FRAME_BYTES)) {
-    throw new HDR10GPUUnavailableError("The video frame exceeds this browser's safe 10-bit GPU memory limit.");
+    throw new Error("The video frame exceeds this browser's safe 10-bit GPU memory limit.");
   }
 
-  let encoderSupport;
-  try {
-    encoderSupport = await VideoEncoder.isConfigSupported({
-      codec: codecString,
-      width,
-      height,
-      bitrate,
-      framerate,
-      hardwareAcceleration: "prefer-hardware",
-    });
-  } catch (error) {
-    throw new HDR10GPUUnavailableError(`The browser could not check HEVC Main 10 support: ${error.message}`);
-  }
+  const encoderSupport = await VideoEncoder.isConfigSupported({
+    codec: codecString,
+    width,
+    height,
+    bitrate,
+    framerate,
+    hardwareAcceleration: "prefer-hardware",
+  });
   if (!encoderSupport.supported || encoderSupport.config?.codec !== codecString) {
-    throw new HDR10GPUUnavailableError(
-      "This browser does not provide an HEVC Main 10 encoder for this video size.",
+    throw new Error(
+      "This browser does not provide an HEVC Main 10 encoder for this video size. No 8-bit or CPU fallback will be used.",
     );
   }
 
-  let device;
-  try {
-    device = await adapter.requestDevice();
-  } catch (error) {
-    throw new HDR10GPUUnavailableError(`WebGPU could not create a device: ${error.message}`);
-  }
-  try {
-    const shaderModule = device.createShaderModule({ code: SHADER });
-    const pipeline = device.createComputePipeline({
-      layout: "auto",
-      compute: { module: shaderModule, entryPoint: "main" },
-    });
-    return { device, pipeline, codecString };
-  } catch (error) {
-    device.destroy();
-    throw new HDR10GPUUnavailableError(`The WebGPU processing pipeline could not be created: ${error.message}`);
-  }
+  const device = await adapter.requestDevice();
+  const shaderModule = device.createShaderModule({ code: SHADER });
+  const pipeline = device.createComputePipeline({
+    layout: "auto",
+    compute: { module: shaderModule, entryPoint: "main" },
+  });
+  return { device, pipeline, codecString };
 }
 
 export async function createHDRFrameProcessor({ width, height, intensity, device, pipeline }) {
@@ -237,7 +210,7 @@ export async function createHDRFrameProcessor({ width, height, intensity, device
     const sampleWidth = sample.codedWidth;
     const sampleHeight = sample.codedHeight;
     if (sampleWidth !== width || sampleHeight !== height) {
-      throw new HDR10GPUUnavailableError("The source video changes frame dimensions; GPU processing is not safe for this file.");
+      throw new Error("The source video changes frame dimensions; GPU processing is not safe for this file.");
     }
 
     const sourceBytes = new Uint8Array(sample.allocationSize({ format: "RGBA" }));
@@ -336,6 +309,6 @@ export async function createGPUHDRPipeline({ width, height, bitrate, frameRate, 
     };
   } catch (error) {
     context.device.destroy();
-    throw new HDR10GPUUnavailableError(`GPU processing resources could not be created: ${error.message}`);
+    throw error;
   }
 }
