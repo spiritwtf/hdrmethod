@@ -2,6 +2,11 @@ import { getFFmpeg, terminateFFmpeg } from "./ffmpeg.js";
 import { analyzeVideo, mountInputFile, releaseInputFile, verifyDecoder } from "./video-analyzer.js";
 import { getHDR10OutputDimensions, processHDR10 } from "./hdr-processor.js";
 import {
+  cancelHDRAcceleration,
+  isHDR10AccelerationUnavailable,
+  processHDR10Accelerated,
+} from "./accelerated-hdr-processor.js";
+import {
   formatBytes,
   formatDuration,
   isSupportedVideoFile,
@@ -364,36 +369,23 @@ async function startProcessing() {
   clearOutput();
   setBusy(true);
   setIndeterminateProgress();
-  setStatus("Preparing HDR10 conversion", "active");
-  elements.processMessage.textContent = "Preparing the local multithreaded FFmpeg encoder.";
+  setStatus("Checking GPU encoder", "active");
+  elements.processMessage.textContent = "Checking whether this browser supports GPU HEVC Main 10 encoding.";
 
   try {
-    await getFFmpeg();
-    if (generation !== state.generation) return;
-    const mountedInput = await mountInputFile(file, state.sourceName);
-    inputName = mountedInput.inputPath;
-    inputMounted = mountedInput.mounted;
-    state.inputName = inputName;
-    state.inputMounted = inputMounted;
-    if (generation !== state.generation) return;
-    setStatus("Verifying video decoder", "active");
-    elements.processMessage.textContent = "Decoding a source frame to confirm this build can read the video codec.";
-    await verifyDecoder(inputName);
-    if (generation !== state.generation) return;
-
-    setStatus("Processing HDR10 video", "active");
-    elements.processMessage.textContent = "Processing locally with zscale and the multithreaded libx265 encoder.";
-    const output = await processHDR10({
+    let gpuFallbackMessage = "";
+    const processingOptions = {
       inputName,
       outputName,
       metadata,
       intensity,
       forceColorMetadata: elements.forceProcess.checked,
       fileSize: file.size,
+      file,
       signal: abortController.signal,
       onStatus: (message) => {
         if (generation !== state.generation) return;
-        elements.processMessage.textContent = message;
+        elements.processMessage.textContent = [gpuFallbackMessage, message].filter(Boolean).join(" ");
       },
       onProgress: ({ ratio }) => {
         if (generation !== state.generation) return;
@@ -402,7 +394,30 @@ async function startProcessing() {
           setProgress(ratio * 100);
         }
       },
-    });
+    };
+    let output;
+    try {
+      output = await processHDR10Accelerated(processingOptions);
+    } catch (error) {
+      if (!isHDR10AccelerationUnavailable(error) || abortController.signal.aborted) throw error;
+      gpuFallbackMessage = `GPU acceleration unavailable: ${error.message} Falling back to the local CPU encoder.`;
+      console.info("GPU HDR10 encoding is unavailable; using the CPU encoder.", error);
+      await getFFmpeg();
+      if (generation !== state.generation) return;
+      const mountedInput = await mountInputFile(file, state.sourceName);
+      inputName = mountedInput.inputPath;
+      inputMounted = mountedInput.mounted;
+      state.inputName = inputName;
+      state.inputMounted = inputMounted;
+      if (generation !== state.generation) return;
+      processingOptions.inputName = inputName;
+      setStatus("Verifying video decoder", "active");
+      elements.processMessage.textContent = `${gpuFallbackMessage} Checking the CPU decoder.`;
+      await verifyDecoder(inputName);
+      if (generation !== state.generation) return;
+      setStatus("Falling back to CPU encoder", "active");
+      output = await processHDR10(processingOptions);
+    }
     if (generation !== state.generation) return;
     terminateFFmpeg();
     inputName = null;
@@ -479,6 +494,9 @@ async function cancelProcessing() {
   if (!state.busy) return;
   state.generation += 1;
   state.processingAbortController?.abort();
+  cancelHDRAcceleration().catch((error) => {
+    console.warn("Could not stop the accelerated conversion after cancellation.", error);
+  });
   setBusy(false);
   terminateFFmpeg();
   state.processingAbortController = null;

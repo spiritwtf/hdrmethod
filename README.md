@@ -7,8 +7,8 @@ A static, browser-based BT.709 SDR-to-10-bit HEVC Main 10 HDR10-compatible conve
 - Drag-and-drop or file-picker input, local preview, metadata analysis and decoder checks.
 - Warns and blocks already-HDR, unsupported, or insufficiently tagged input by default; an explicit force-processing checkbox can override color metadata detection when the user knows the source is SDR.
 - Adjustable 0–100 nominal HDR peak target, from 100 to 1000 nits. A setting of 0 still converts the pixels to BT.2020/PQ.
-- `zscale` pixel conversion through a 16-bit linear-light intermediate, then 10-bit 4:2:0 HEVC Main 10 encoding with `libx265`.
-- x265 quality encoding (`medium`, CRF 18); 4K sources are warned and automatically downscaled to a 1080p maximum while preserving aspect ratio and frame rate.
+- WebGPU HDR conversion and WebCodecs HEVC Main 10 hardware encoding when supported, with local x265 CPU fallback.
+- x265 fallback quality encoding (`fast`, CRF 18); 4K sources are warned and automatically downscaled to a 1080p maximum while preserving aspect ratio and frame rate.
 - Output verification checks the HEVC Main 10 profile, 10-bit pixel format, and BT.2020/PQ color signaling before enabling download.
 - Real FFmpeg progress when available, cancel by terminating the worker, before/after wipe comparison and local Blob download.
 
@@ -16,7 +16,7 @@ A static, browser-based BT.709 SDR-to-10-bit HEVC Main 10 HDR10-compatible conve
 
 - HTML, CSS and native JavaScript modules; no frontend framework or application server.
 - `@ffmpeg/ffmpeg` 0.12.15 and `@ffmpeg/core-mt` 0.12.10 from version-pinned jsDelivr URLs.
-- WebAssembly, Web Workers and SharedArrayBuffer. A local service worker adds COOP/COEP response headers so the static GitHub Pages site can run the multithreaded core.
+- WebAssembly, Web Workers and SharedArrayBuffer for CPU encoding, plus optional WebGPU and WebCodecs hardware encoding. A local service worker adds COOP/COEP response headers so the static GitHub Pages site can run the multithreaded core.
 
 ## Run locally
 
@@ -38,15 +38,15 @@ The navigation GitHub links point to https://github.com/spiritwtf/hdrmethod.
 
 ## FFmpeg.wasm HDR pipeline
 
-By default, the app accepts BT.709 SDR input only. The optional force-processing checkbox bypasses color metadata classification and explicitly interprets the input primaries, transfer and matrix as BT.709; it cannot bypass decoder, file-size or even-dimension requirements. Forcing actual HDR or other color formats can produce incorrect color and brightness. 4K-class sources are warned about and scaled to fit within 1920×1080 (or 1080×1920 for portrait video), preserving aspect ratio and frame rate. `zscale` linearizes the source at a 100-nit reference, converts to BT.2020/PQ, and writes `yuv420p10le`; the intensity control sets the nominal peak from 100 to 1000 nits. A 16-bit intermediate is used because float `lutrgb` processing exceeds the tested WASM core's memory/format limits. The filter worker count is limited to one for reliable zscale operation. x265 normally uses its automatic thread pool, but outputs at or above 180 megapixels per second use a two-thread pool and one frame thread, with decoding limited to one thread, to reduce peak memory. The MP4 output is tagged as BT.2020, SMPTE ST 2084, limited-range and `hvc1`, then checked with FFprobe.
+By default, the app accepts BT.709 SDR input only. The optional force-processing checkbox bypasses color metadata classification and explicitly interprets the input primaries, transfer and matrix as BT.709; it cannot bypass decoder, file-size or even-dimension requirements. Forcing actual HDR or other color formats can produce incorrect color and brightness. 4K-class sources are warned about and scaled to fit within 1920×1080 (or 1080×1920 for portrait video), preserving aspect ratio and frame rate. `zscale` linearizes the source at a 100-nit reference, converts to BT.2020/PQ, and writes `yuv420p10le`; the intensity control sets the nominal peak from 100 to 1000 nits. A 16-bit intermediate is used because float `lutrgb` processing exceeds the tested WASM core's memory/format limits. The filter graph uses up to four threads on lower-throughput output and one thread on high-throughput output to balance speed and memory. x265 uses the `fast` preset at CRF 18; this keeps the quality target while potentially producing larger files than `medium`. Outputs at or above 180 megapixels per second use a two-thread pool and one frame thread, with decoding limited to one thread, to reduce peak memory. The MP4 output is tagged as BT.2020, SMPTE ST 2084, limited-range and `hvc1`, then checked with FFprobe.
 
 This is a pixel conversion, not metadata-only tagging. It cannot restore detail absent from the source. Mastering-display and content-light metadata are not synthesized because they cannot be accurately inferred from an SDR file; output is therefore described as HDR10-compatible rather than claiming source mastering metadata.
 
 ## Formats and compatibility
 
-The file picker highlights MP4, MKV, MOV and WEBM, but compatibility depends on demuxers and decoders in the pinned FFmpeg core. The app probes the file and attempts to decode a frame; filename extensions do not establish codec support. Inputs must be BT.709 SDR and have even dimensions for 4:2:0 output. 4K-class input is resized as described above; lower-resolution input is not resized. Browser preview support is separate from FFmpeg support.
+The file picker highlights MP4, MKV, MOV and WEBM, but compatibility depends on browser codecs and the pinned FFmpeg core. The app probes the file and attempts to decode a frame; filename extensions do not establish codec support. Inputs must be BT.709 SDR and have even dimensions for 4:2:0 output. 4K-class input is resized as described above; lower-resolution input is not resized. If WebGPU or a browser HEVC Main 10 encoder is unavailable, processing falls back to local x265. Browser preview support is separate from conversion support.
 
-Use a current desktop browser with WebAssembly threads, SharedArrayBuffer, service workers and cross-origin isolation enabled. The page must be served from HTTPS or localhost. This path does not require WebGPU or a browser HEVC encoder.
+Use a current desktop browser with WebAssembly threads, SharedArrayBuffer, service workers and cross-origin isolation enabled. The page must be served from HTTPS or localhost. GPU encoding additionally requires WebGPU and browser HEVC Main 10 encoder support; otherwise the local x265 fallback is used.
 
 ## Large videos, cancellation and memory
 

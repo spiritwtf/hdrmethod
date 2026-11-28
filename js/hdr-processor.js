@@ -4,6 +4,7 @@ const BASE_PEAK_NITS = 100;
 const MAX_PEAK_NITS = 1000;
 const MAX_LOG_LINES = 80;
 const X265_AUTO_THREAD_PIXEL_RATE_LIMIT = 180_000_000;
+const FILTER_THREAD_LIMIT = 4;
 const MP4_COPY_AUDIO_CODECS = new Set(["aac", "mp3", "alac", "ac3", "eac3"]);
 
 export function getHDR10OutputDimensions({ width, height }) {
@@ -126,6 +127,10 @@ function encodingArguments({
 }) {
   const pixelRate = outputDimensions.width * outputDimensions.height * (metadata.frameRate || 30);
   const highPixelRate = pixelRate >= X265_AUTO_THREAD_PIXEL_RATE_LIMIT;
+  const hardwareThreads = navigator.hardwareConcurrency || 4;
+  const filterThreads = highPixelRate
+    ? 1
+    : Math.max(1, Math.min(FILTER_THREAD_LIMIT, hardwareThreads - 1));
   const x265Threads = highPixelRate
     ? "pools=2:frame-threads=1"
     : "pools=auto:frame-threads=2";
@@ -133,7 +138,7 @@ function encodingArguments({
     "-hide_banner",
     "-loglevel", "error",
     ...(highPixelRate ? ["-threads", "1"] : []),
-    "-filter_threads", "1",
+    "-filter_threads", String(filterThreads),
     "-i", inputName,
     "-map", "0:v:0",
     "-map", "0:a?",
@@ -142,7 +147,7 @@ function encodingArguments({
     "-vf", conversionFilter(intensity, forceColorMetadata, outputDimensions),
     "-fps_mode", "passthrough",
     "-c:v", "libx265",
-    "-preset", "medium",
+    "-preset", "fast",
     "-crf", "18",
     "-profile:v", "main10",
     "-pix_fmt", "yuv420p10le",
