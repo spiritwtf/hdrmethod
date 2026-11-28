@@ -225,7 +225,7 @@ function updateCompatibilityState() {
     if (!metadata.isSDR) {
       messages.push("Forced conversion will interpret the source color metadata as BT.709 SDR.");
     } else {
-      messages.push("Ready to convert locally. GPU HEVC Main 10 will be tried first; the multithreaded libx265 CPU encoder is the fallback.");
+      messages.push("Ready to convert locally with zscale and the multithreaded libx265 Main 10 encoder.");
     }
     if (outputDimensions.downscaled) {
       messages.push(
