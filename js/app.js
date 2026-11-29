@@ -203,7 +203,7 @@ function updateCompatibilityState() {
     const outputDimensions = getHDR10OutputDimensions(metadata);
     if (outputDimensions.downscaled) {
       const downscaleWarning =
-        `4K source detected. HDR10 output will be automatically downscaled to ${outputDimensions.width} × ${outputDimensions.height} (1080p maximum), preserving aspect ratio and frame rate.`;
+        `Source exceeds 1080p. HDR10 output will be automatically downscaled to ${outputDimensions.width} × ${outputDimensions.height}, preserving aspect ratio and frame rate.`;
       elements.compatibilityNotice.textContent = [
         elements.compatibilityNotice.textContent,
         downscaleWarning,
@@ -229,7 +229,7 @@ function updateCompatibilityState() {
     }
     if (outputDimensions.downscaled) {
       messages.push(
-        `The 4K source will be downscaled to ${outputDimensions.width} × ${outputDimensions.height} (1080p maximum).`,
+        `The source will be downscaled to ${outputDimensions.width} × ${outputDimensions.height} (1080p maximum).`,
       );
     }
     elements.processMessage.textContent = messages.join(" ");
@@ -318,7 +318,7 @@ async function selectFile(file) {
     const outputDimensions = getHDR10OutputDimensions(metadata);
     if (outputDimensions.downscaled) {
       showToast(
-        `4K source detected. It will be automatically downscaled to ${outputDimensions.width} × ${outputDimensions.height} (1080p maximum).`,
+        `Source exceeds 1080p. It will be automatically downscaled to ${outputDimensions.width} × ${outputDimensions.height}.`,
       );
     }
     clearIndeterminateProgress();

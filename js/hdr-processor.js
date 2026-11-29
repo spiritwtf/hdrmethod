@@ -7,11 +7,10 @@ const X265_AUTO_THREAD_PIXEL_RATE_LIMIT = 180_000_000;
 const MP4_COPY_AUDIO_CODECS = new Set(["aac", "mp3", "alac", "ac3", "eac3"]);
 
 export function getHDR10OutputDimensions({ width, height }) {
-  const is4K = width >= 3840 || height >= 3840 || (width >= 2160 && height >= 2160);
-  if (!is4K) return { width, height, downscaled: false };
-
   const maxWidth = width >= height ? 1920 : 1080;
   const maxHeight = width >= height ? 1080 : 1920;
+  if (width <= maxWidth && height <= maxHeight) return { width, height, downscaled: false };
+
   const scale = Math.min(maxWidth / width, maxHeight / height);
   return {
     width: Math.max(2, Math.floor((width * scale) / 2) * 2),
