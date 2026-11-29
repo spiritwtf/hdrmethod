@@ -44,6 +44,8 @@ const elements = {
   outputName: document.querySelector("#output-name"),
   outputStats: document.querySelector("#output-stats"),
   downloadButton: document.querySelector("#download-button"),
+  supportDialog: document.querySelector("#support-dialog"),
+  supportDialogClose: document.querySelector("#support-dialog-close"),
   toast: document.querySelector("#toast"),
 };
 
@@ -434,6 +436,7 @@ async function startProcessing() {
     elements.elapsedTime.textContent = formatDuration((Date.now() - state.startedAt) / 1000);
     elements.playToggle.disabled = false;
     elements.exportCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    elements.supportDialog.showModal();
   } catch (error) {
     if (generation !== state.generation) return;
     const message = error.message;
@@ -550,6 +553,10 @@ elements.removeFile.addEventListener("click", () => {
 });
 elements.startButton.addEventListener("click", startProcessing);
 elements.cancelButton.addEventListener("click", cancelProcessing);
+elements.supportDialogClose.addEventListener("click", () => elements.supportDialog.close());
+elements.supportDialog.addEventListener("click", (event) => {
+  if (event.target === elements.supportDialog) elements.supportDialog.close();
+});
 elements.forceProcess.addEventListener("change", updateCompatibilityState);
 elements.intensity.addEventListener("input", updateIntensity);
 elements.compareRange.addEventListener("input", updateComparison);
