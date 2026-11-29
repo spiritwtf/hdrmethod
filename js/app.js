@@ -75,6 +75,7 @@ const state = {
   toastTimer: null,
   syncingPreview: false,
   processingAbortController: null,
+  supportDialogPreviousFocus: null,
 };
 
 function showToast(message) {
@@ -82,6 +83,20 @@ function showToast(message) {
   elements.toast.classList.remove("hidden");
   clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => elements.toast.classList.add("hidden"), 7000);
+}
+
+function openSupportDialog() {
+  state.supportDialogPreviousFocus = document.activeElement instanceof HTMLElement
+    ? document.activeElement
+    : null;
+  elements.supportDialog.classList.remove("hidden");
+  elements.supportDialogClose.focus();
+}
+
+function closeSupportDialog() {
+  elements.supportDialog.classList.add("hidden");
+  state.supportDialogPreviousFocus?.focus();
+  state.supportDialogPreviousFocus = null;
 }
 
 function setStatus(message, mode = "idle") {
@@ -436,7 +451,7 @@ async function startProcessing() {
     elements.elapsedTime.textContent = formatDuration((Date.now() - state.startedAt) / 1000);
     elements.playToggle.disabled = false;
     elements.exportCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    elements.supportDialog.showModal();
+    openSupportDialog();
   } catch (error) {
     if (generation !== state.generation) return;
     const message = error.message;
@@ -553,9 +568,30 @@ elements.removeFile.addEventListener("click", () => {
 });
 elements.startButton.addEventListener("click", startProcessing);
 elements.cancelButton.addEventListener("click", cancelProcessing);
-elements.supportDialogClose.addEventListener("click", () => elements.supportDialog.close());
+elements.supportDialogClose.addEventListener("click", closeSupportDialog);
 elements.supportDialog.addEventListener("click", (event) => {
-  if (event.target === elements.supportDialog) elements.supportDialog.close();
+  if (event.target === elements.supportDialog) closeSupportDialog();
+});
+elements.supportDialog.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeSupportDialog();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = [
+    elements.supportDialogClose,
+    ...elements.supportDialog.querySelectorAll("a[href]"),
+  ];
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
 });
 elements.forceProcess.addEventListener("change", updateCompatibilityState);
 elements.intensity.addEventListener("input", updateIntensity);
