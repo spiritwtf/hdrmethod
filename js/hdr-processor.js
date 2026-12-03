@@ -1,5 +1,5 @@
-// Compatibility path: FFmpeg.wasm (zscale + libx265). Used when the browser
-// has no hardware HEVC Main 10 encoder or cannot decode the source itself.
+// Conversion path: FFmpeg.wasm (zscale + libx265). This is the only encoder;
+// the WebCodecs hardware HEVC path was removed (its output broke TikTok uploads).
 
 import {
   ConversionCanceledError,
@@ -184,7 +184,7 @@ export async function processHDR10FFmpeg({
     throw new Error("Only SDR input can be converted to HDR10 unless force processing is enabled.");
   }
   if (file.size > MAX_FFMPEG_INPUT_BYTES) {
-    throw new Error("This file is larger than the 1 GiB limit of the compatibility encoder. Try a smaller video or a browser with hardware HEVC encoding (Chrome or Edge on a desktop).");
+    throw new Error("This file is larger than the 1 GiB limit of the x265 encoder. Try a shorter or smaller video.");
   }
   const output = getHDR10OutputDimensions(metadata);
   if (!output.width || !output.height) throw new Error("The video dimensions are unknown, so it cannot be converted.");

@@ -1,15 +1,7 @@
 import { canUseMultithreadCore, terminateFFmpeg } from "./ffmpeg.js";
 import { analyzeVideo } from "./video-analyzer.js";
 import { processHDR10FFmpeg } from "./hdr-processor.js";
-import {
-  FastPathUnavailableError,
-  checkHardwareEncoder,
-  disableFastPath,
-  fastPathApisAvailable,
-  getFastPathUnavailableReason,
-  processHDR10Fast,
-} from "./fast-processor.js";
-import { MAX_INPUT_BYTES, getHDR10OutputDimensions, isCancelError } from "./hdr-common.js";
+import { MAX_FFMPEG_INPUT_BYTES, getHDR10OutputDimensions, isCancelError } from "./hdr-common.js";
 import {
   formatBytes,
   formatDuration,
@@ -72,7 +64,6 @@ const metadataElements = {
 const state = {
   file: null,
   metadata: null,
-  hardwareReady: null,
   sourceUrl: null,
   outputUrl: null,
   busy: false,
@@ -168,31 +159,14 @@ function isConvertible() {
     && state.metadata
     && (state.metadata.isSDR || elements.forceProcess.checked)
     && hasSupportedDimensions(state.metadata)
-    && plannedEngine(state.metadata) !== "none",
+    && encoderAvailable(),
   );
 }
 
-// `?engine=ffmpeg` forces the FFmpeg encoder (for troubleshooting).
-const forceFFmpegEngine = new URLSearchParams(location.search).get("engine") === "ffmpeg";
-
-function withoutFinalPeriod(text) {
-  return String(text).trim().replace(/\.+$/, "");
-}
-
-function hardwarePathLikely(metadata) {
-  return Boolean(
-    !forceFFmpegEngine
-    && metadata?.source === "mediabunny"
-    && metadata.browserCanDecode
-    && state.hardwareReady !== false
-    && fastPathApisAvailable(),
-  );
-}
-
-/** "hardware", "cpu", or "none" when this browser has no usable encoder. */
-function plannedEngine(metadata) {
-  if (hardwarePathLikely(metadata)) return "hardware";
-  return canUseMultithreadCore() ? "cpu" : "none";
+// Output is always encoded with libx265 (FFmpeg.wasm). The WebCodecs hardware
+// HEVC path was removed because its files caused problems on TikTok upload.
+function encoderAvailable() {
+  return canUseMultithreadCore();
 }
 
 function clearOutput() {
@@ -217,14 +191,14 @@ function updateCompatibilityState() {
   if (!metadata) return;
   elements.compatibilityNotice.classList.add("hidden");
   elements.compatibilityNotice.textContent = "";
-  const engine = plannedEngine(metadata);
+  const canEncode = encoderAvailable();
   if (!hasSupportedDimensions(metadata)) {
     elements.compatibilityNotice.textContent =
       "The video dimensions could not be read, so this file cannot be converted.";
     elements.compatibilityNotice.classList.remove("hidden");
-  } else if (engine === "none") {
+  } else if (!canEncode) {
     elements.compatibilityNotice.textContent =
-      "This browser can't convert videos: it has no hardware HEVC Main 10 encoder and blocks the CPU encoder. "
+      "This browser can't convert videos: it blocks the multithreaded x265 encoder. "
       + "This is common in TikTok, Instagram and Discord in-app browsers and in private windows. "
       + "Open this page directly in Chrome, Edge or Safari.";
     elements.compatibilityNotice.classList.remove("hidden");
@@ -259,7 +233,7 @@ function updateCompatibilityState() {
     if (!hasSupportedDimensions(metadata)) {
       setStatus("Unsupported dimensions");
       elements.processMessage.textContent = "The video dimensions could not be read from this file.";
-    } else if (engine === "none") {
+    } else if (!canEncode) {
       setStatus("Browser not supported");
       elements.processMessage.textContent = "Open this page in Chrome, Edge or Safari (not inside another app) to convert.";
     } else {
@@ -273,13 +247,7 @@ function updateCompatibilityState() {
     if (!metadata.isSDR) {
       messages.push("Forced conversion will interpret the source color metadata as BT.709 SDR.");
     }
-    messages.push(engine === "hardware"
-      ? "Your GPU's hardware HEVC Main 10 encoder will be used for fast conversion."
-      : forceFFmpegEngine
-        ? "The CPU encoder was requested with ?engine=ffmpeg, so x265 will run on the CPU (slower)."
-        : state.hardwareReady === false || !fastPathApisAvailable()
-        ? `GPU encoding is unavailable: ${withoutFinalPeriod(getFastPathUnavailableReason() || "no hardware HEVC Main 10 encoder")}. The x265 encoder will run on the CPU (slower).`
-        : "The browser can't decode this file format itself, so the x265 encoder will run on the CPU (slower).");
+    messages.push("The video will be encoded with x265 on the CPU.");
     if (outputDimensions.downscaled) {
       messages.push(
         `The source will be downscaled to ${outputDimensions.width} × ${outputDimensions.height} (1080p maximum).`,
@@ -296,7 +264,6 @@ function clearFileState() {
   elements.forceProcess.disabled = true;
   state.file = null;
   state.metadata = null;
-  state.hardwareReady = null;
   elements.fileInput.value = "";
   elements.fileRow.classList.add("hidden");
   elements.infoCard.classList.add("hidden");
@@ -328,8 +295,8 @@ async function selectFile(file) {
     showToast("Choose a non-empty video file (MP4, MKV, MOV, WEBM, or another FFmpeg-readable format).");
     return;
   }
-  if (file.size > MAX_INPUT_BYTES) {
-    showToast("This file is larger than 2 GiB. Try a shorter or smaller video.");
+  if (file.size > MAX_FFMPEG_INPUT_BYTES) {
+    showToast("This file is larger than 1 GiB. Try a shorter or smaller video.");
     return;
   }
 
@@ -360,11 +327,6 @@ async function selectFile(file) {
       },
     });
     if (generation !== state.generation) return;
-    if (hardwarePathLikely(metadata)) {
-      elements.processMessage.textContent = "Checking for a hardware HEVC Main 10 encoder.";
-      state.hardwareReady = await checkHardwareEncoder(metadata);
-      if (generation !== state.generation) return;
-    }
     state.metadata = metadata;
     renderMetadata(metadata);
     const outputDimensions = getHDR10OutputDimensions(metadata);
@@ -403,27 +365,8 @@ async function convert({ file, metadata, intensity, forceColorMetadata, signal, 
     setProgress(ratio * 100);
   };
 
-  let hardwareError = null;
-  if (hardwarePathLikely(metadata)) {
-    try {
-      setStatus("Processing HDR10 video (hardware)", "active");
-      const output = await processHDR10Fast({ file, metadata, intensity, signal, onStatus, onProgress });
-      return { output, engine: "hardware" };
-    } catch (error) {
-      if (isCancelError(error) || signal.aborted || !isCurrent()) throw error;
-      console.warn("Hardware conversion is unavailable; switching to the FFmpeg encoder.", error);
-      if (error instanceof FastPathUnavailableError && /encoder/i.test(error.message)) {
-        disableFastPath(error.message);
-      }
-      hardwareError = withoutFinalPeriod(error?.message || error);
-      clearIndeterminateProgress();
-      setIndeterminateProgress();
-      onStatus(`GPU encoding failed (${hardwareError}), so the CPU encoder is taking over.`);
-    }
-  }
-
   setStatus("Processing HDR10 video", "active");
-  const output = await processHDR10FFmpeg({
+  return processHDR10FFmpeg({
     file,
     metadata,
     intensity,
@@ -432,7 +375,6 @@ async function convert({ file, metadata, intensity, forceColorMetadata, signal, 
     onStatus,
     onProgress,
   });
-  return { output, engine: "ffmpeg", hardwareError };
 }
 
 async function startProcessing() {
@@ -450,7 +392,7 @@ async function startProcessing() {
   elements.processMessage.textContent = "Preparing the local encoder.";
 
   try {
-    const { output, engine, hardwareError } = await convert({
+    const output = await convert({
       file,
       metadata,
       intensity,
@@ -480,7 +422,7 @@ async function startProcessing() {
     setProgress(100);
     setStatus("Completed", "success");
     elements.processMessage.textContent =
-      `Finished in ${formatDuration((Date.now() - state.startedAt) / 1000)}${engine === "hardware" ? " with hardware encoding" : ""}. Verified as 10-bit HEVC Main 10 with BT.2020/PQ signaling; mastering-display metadata is not synthesized.${hardwareError ? ` The CPU encoder was used because GPU encoding failed: ${hardwareError}.` : ""}`;
+      `Finished in ${formatDuration((Date.now() - state.startedAt) / 1000)} with x265. Verified as 10-bit HEVC Main 10 with BT.2020/PQ signaling; mastering-display metadata is not synthesized.`;
     elements.elapsedTime.textContent = formatDuration((Date.now() - state.startedAt) / 1000);
     elements.playToggle.disabled = false;
     elements.exportCard.scrollIntoView({ behavior: "smooth", block: "nearest" });

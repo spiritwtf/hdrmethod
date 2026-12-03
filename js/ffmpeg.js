@@ -135,8 +135,8 @@ async function loadCore(mode, version, onStatus) {
 }
 
 const NO_ENCODER_MESSAGE =
-  "This browser can't run the HDR encoder here: it has no hardware HEVC Main 10 encoder and it blocks the "
-  + "multithreaded fallback (common in TikTok, Instagram and Discord in-app browsers and in private windows). "
+  "This browser can't run the HDR encoder here: it blocks the multithreaded x265 encoder "
+  + "(common in TikTok, Instagram and Discord in-app browsers and in private windows). "
   + "Open this page directly in Chrome, Edge or Safari and try again.";
 
 export function getFFmpeg({ onStatus, requireMultithread = false } = {}) {
