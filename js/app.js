@@ -6,6 +6,7 @@ import {
   checkHardwareEncoder,
   disableFastPath,
   fastPathApisAvailable,
+  getFastPathUnavailableReason,
   processHDR10Fast,
 } from "./fast-processor.js";
 import { MAX_INPUT_BYTES, getHDR10OutputDimensions, isCancelError } from "./hdr-common.js";
@@ -174,6 +175,10 @@ function isConvertible() {
 // `?engine=ffmpeg` forces the FFmpeg encoder (for troubleshooting).
 const forceFFmpegEngine = new URLSearchParams(location.search).get("engine") === "ffmpeg";
 
+function withoutFinalPeriod(text) {
+  return String(text).trim().replace(/\.+$/, "");
+}
+
 function hardwarePathLikely(metadata) {
   return Boolean(
     !forceFFmpegEngine
@@ -273,7 +278,7 @@ function updateCompatibilityState() {
       : forceFFmpegEngine
         ? "The CPU encoder was requested with ?engine=ffmpeg, so x265 will run on the CPU (slower)."
         : state.hardwareReady === false || !fastPathApisAvailable()
-        ? "This browser has no hardware HEVC Main 10 encoder, so the x265 encoder will run on the CPU (slower)."
+        ? `GPU encoding is unavailable: ${withoutFinalPeriod(getFastPathUnavailableReason() || "no hardware HEVC Main 10 encoder")}. The x265 encoder will run on the CPU (slower).`
         : "The browser can't decode this file format itself, so the x265 encoder will run on the CPU (slower).");
     if (outputDimensions.downscaled) {
       messages.push(
@@ -398,6 +403,7 @@ async function convert({ file, metadata, intensity, forceColorMetadata, signal, 
     setProgress(ratio * 100);
   };
 
+  let hardwareError = null;
   if (hardwarePathLikely(metadata)) {
     try {
       setStatus("Processing HDR10 video (hardware)", "active");
@@ -409,9 +415,10 @@ async function convert({ file, metadata, intensity, forceColorMetadata, signal, 
       if (error instanceof FastPathUnavailableError && /encoder/i.test(error.message)) {
         disableFastPath(error.message);
       }
+      hardwareError = withoutFinalPeriod(error?.message || error);
       clearIndeterminateProgress();
       setIndeterminateProgress();
-      onStatus("Hardware encoding is not available for this video, so the FFmpeg encoder is taking over.");
+      onStatus(`GPU encoding failed (${hardwareError}), so the CPU encoder is taking over.`);
     }
   }
 
@@ -425,7 +432,7 @@ async function convert({ file, metadata, intensity, forceColorMetadata, signal, 
     onStatus,
     onProgress,
   });
-  return { output, engine: "ffmpeg" };
+  return { output, engine: "ffmpeg", hardwareError };
 }
 
 async function startProcessing() {
@@ -443,7 +450,7 @@ async function startProcessing() {
   elements.processMessage.textContent = "Preparing the local encoder.";
 
   try {
-    const { output, engine } = await convert({
+    const { output, engine, hardwareError } = await convert({
       file,
       metadata,
       intensity,
@@ -473,7 +480,7 @@ async function startProcessing() {
     setProgress(100);
     setStatus("Completed", "success");
     elements.processMessage.textContent =
-      `Finished in ${formatDuration((Date.now() - state.startedAt) / 1000)}${engine === "hardware" ? " with hardware encoding" : ""}. Verified as 10-bit HEVC Main 10 with BT.2020/PQ signaling; mastering-display metadata is not synthesized.`;
+      `Finished in ${formatDuration((Date.now() - state.startedAt) / 1000)}${engine === "hardware" ? " with hardware encoding" : ""}. Verified as 10-bit HEVC Main 10 with BT.2020/PQ signaling; mastering-display metadata is not synthesized.${hardwareError ? ` The CPU encoder was used because GPU encoding failed: ${hardwareError}.` : ""}`;
     elements.elapsedTime.textContent = formatDuration((Date.now() - state.startedAt) / 1000);
     elements.playToggle.disabled = false;
     elements.exportCard.scrollIntoView({ behavior: "smooth", block: "nearest" });

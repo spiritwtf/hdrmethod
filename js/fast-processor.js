@@ -48,19 +48,34 @@ const HEVC_LEVELS = [
 ];
 
 let fastPathDisabledReason = null;
+let lastUnavailableReason = null;
+let webgl2Available = null;
 const encoderTests = new Map();
 
 export function disableFastPath(reason) {
   fastPathDisabledReason = reason || "disabled";
 }
 
+function missingFastPathApi() {
+  if (typeof VideoEncoder !== "function"
+    || typeof VideoDecoder !== "function"
+    || typeof VideoFrame !== "function"
+    || typeof EncodedVideoChunk !== "function") {
+    return "this browser has no WebCodecs video encoder";
+  }
+  // Probed once: creating WebGL contexts repeatedly can make the browser drop older ones.
+  if (webgl2Available === null) webgl2Available = isWebGL2Available();
+  if (!webgl2Available) return "WebGL2 is unavailable, so graphics acceleration is off or blocked";
+  return null;
+}
+
 export function fastPathApisAvailable() {
-  return !fastPathDisabledReason
-    && typeof VideoEncoder === "function"
-    && typeof VideoDecoder === "function"
-    && typeof VideoFrame === "function"
-    && typeof EncodedVideoChunk === "function"
-    && isWebGL2Available();
+  return !fastPathDisabledReason && !missingFastPathApi();
+}
+
+/** Why the hardware engine cannot be used, in a few words for the UI; null if it can. */
+export function getFastPathUnavailableReason() {
+  return fastPathDisabledReason || missingFastPathApi() || lastUnavailableReason;
 }
 
 function toBytes(source) {
@@ -109,16 +124,51 @@ function encodeOptions(config, keyFrame) {
  * a variable-bitrate target by half). Falls back to variable bitrate.
  */
 async function selectEncoderConfig(output, frameRate) {
-  const quantizer = encoderConfigFor(output, frameRate, "quantizer");
-  try {
-    await testEncoder(quantizer);
-    return quantizer;
-  } catch (error) {
-    if (!(error instanceof FastPathUnavailableError)) throw error;
-  }
   const variable = encoderConfigFor(output, frameRate, "variable");
-  await testEncoder(variable);
-  return variable;
+  // Last resort: only the fields every implementation understands.
+  const { latencyMode, framerate, ...minimal } = variable;
+  const candidates = [encoderConfigFor(output, frameRate, "quantizer"), variable, minimal];
+  let firstError = null;
+  for (const config of candidates) {
+    try {
+      await testEncoder(config);
+      return config;
+    } catch (error) {
+      if (!(error instanceof FastPathUnavailableError)) throw error;
+      firstError ||= error;
+    }
+  }
+  if (firstError.unsupportedConfig) {
+    throw new FastPathUnavailableError(await diagnoseMissingEncoder(output));
+  }
+  throw firstError;
+}
+
+/** Explains why no HEVC Main 10 encoder was offered, by probing simpler encoders. */
+async function diagnoseMissingEncoder(output) {
+  const probe = async (codec, extra) => {
+    try {
+      const support = await VideoEncoder.isConfigSupported({
+        codec,
+        width: output.width,
+        height: output.height,
+        bitrate: 8_000_000,
+        framerate: 30,
+        hardwareAcceleration: "prefer-hardware",
+        ...extra,
+      });
+      return support?.supported === true;
+    } catch {
+      return false;
+    }
+  };
+  if (await probe("hvc1.1.6.L123.B0", { hevc: { format: "hevc" } })) {
+    return "the GPU encoder offers only 8-bit HEVC, and HDR10 needs 10-bit";
+  }
+  if (await probe("avc1.640028", { avc: { format: "avc" } })) {
+    return "the browser offers no HEVC hardware encoder on this device (H.264 only)";
+  }
+  return "the browser offers no hardware video encoder; check graphics acceleration and the GPU driver";
 }
 
 function firstSpsFromDescription(description) {
@@ -143,7 +193,7 @@ function waitForDequeue(encoder) {
  * HEVC Main 10 encoder for this size (isConfigSupported alone is not reliable).
  */
 async function testEncoder(config) {
-  const key = `${config.codec}|${config.width}x${config.height}|${config.bitrate}|${config.bitrateMode}`;
+  const key = JSON.stringify(config);
   if (!encoderTests.has(key)) {
     encoderTests.set(key, runEncoderTest(config).catch((error) => {
       encoderTests.delete(key);
@@ -161,7 +211,9 @@ async function runEncoderTest(config) {
     throw new FastPathUnavailableError(`The HEVC Main 10 encoder configuration was rejected: ${error.message}`);
   }
   if (!support?.supported) {
-    throw new FastPathUnavailableError("This browser has no hardware HEVC Main 10 encoder for this video size.");
+    const error = new FastPathUnavailableError("This browser has no hardware HEVC Main 10 encoder for this video size.");
+    error.unsupportedConfig = true;
+    throw error;
   }
 
   let description = null;
@@ -385,8 +437,10 @@ export async function checkHardwareEncoder(metadata) {
   if (!output.width || !output.height) return false;
   try {
     await selectEncoderConfig(output, metadata.frameRate);
+    lastUnavailableReason = null;
     return true;
   } catch (error) {
+    lastUnavailableReason = String(error?.message || error);
     console.info("Hardware HEVC Main 10 encoding is unavailable.", error);
     return false;
   }
