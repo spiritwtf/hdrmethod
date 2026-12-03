@@ -103,4 +103,4 @@ Output is created as a local Blob and downloaded through a Blob URL. User video 
 
 ## Third-party code
 
-See [js/vendor/README.md](./js/vendor/README.md).
+See [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md) for every component, its license and how it is used. In short: Mediabunny (MPL-2.0) and ffmpeg.wasm (MIT) are redistributed unmodified in `js/vendor/`; the FFmpeg/x265 WebAssembly core (GPL-2.0-or-later) is loaded from a public CDN at runtime.
