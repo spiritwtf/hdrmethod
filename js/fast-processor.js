@@ -31,6 +31,9 @@ export class FastPathUnavailableError extends Error {
 const MP4_COPY_AUDIO_CODECS = new Set(["aac", "mp3", "ac3", "eac3"]);
 const KEYFRAME_INTERVAL_US = 2_000_000;
 const MAX_ENCODE_QUEUE = 8;
+// Constant QP for the hardware encoder; at 1080p30 this is ~11 Mbps, at or above
+// the quality of the CPU path (x265 ultrafast CRF 12) and the previous x265 medium CRF 18.
+const HW_QUANTIZER = 26;
 const NAL_SPS = 33;
 
 // HEVC Main / Main 10, Main tier: max luma picture size, max luma sample rate, max bitrate (bit/s).
@@ -80,18 +83,42 @@ function hevcMain10Codec(width, height, frameRate, bitrate) {
   return `hvc1.2.4.L${level.idc}.B0`;
 }
 
-function encoderConfigFor(output, frameRate) {
+function encoderConfigFor(output, frameRate, bitrateMode) {
   const bitrate = chooseBitrate(output.width, output.height, frameRate);
   return {
     codec: hevcMain10Codec(output.width, output.height, frameRate, bitrate),
     width: output.width,
     height: output.height,
     bitrate,
-    bitrateMode: "variable",
+    bitrateMode,
     framerate: Math.min(Math.max(frameRate || 30, 1), 120),
     latencyMode: "quality",
     hevc: { format: "hevc" },
   };
+}
+
+function encodeOptions(config, keyFrame) {
+  return config.bitrateMode === "quantizer"
+    ? { keyFrame, hevc: { quantizer: HW_QUANTIZER } }
+    : { keyFrame };
+}
+
+/**
+ * Prefers constant-QP encoding, which gives the same quality on every GPU;
+ * hardware encoders treat bitrate targets very differently (some undershoot
+ * a variable-bitrate target by half). Falls back to variable bitrate.
+ */
+async function selectEncoderConfig(output, frameRate) {
+  const quantizer = encoderConfigFor(output, frameRate, "quantizer");
+  try {
+    await testEncoder(quantizer);
+    return quantizer;
+  } catch (error) {
+    if (!(error instanceof FastPathUnavailableError)) throw error;
+  }
+  const variable = encoderConfigFor(output, frameRate, "variable");
+  await testEncoder(variable);
+  return variable;
 }
 
 function firstSpsFromDescription(description) {
@@ -116,7 +143,7 @@ function waitForDequeue(encoder) {
  * HEVC Main 10 encoder for this size (isConfigSupported alone is not reliable).
  */
 async function testEncoder(config) {
-  const key = `${config.codec}|${config.width}x${config.height}|${config.bitrate}`;
+  const key = `${config.codec}|${config.width}x${config.height}|${config.bitrate}|${config.bitrateMode}`;
   if (!encoderTests.has(key)) {
     encoderTests.set(key, runEncoderTest(config).catch((error) => {
       encoderTests.delete(key);
@@ -163,7 +190,7 @@ async function runEncoderTest(config) {
       duration: 33_333,
       colorSpace: HDR10_COLOR_SPACE,
     });
-    encoder.encode(frame, { keyFrame: true });
+    encoder.encode(frame, encodeOptions(config, true));
     frame.close();
     await encoder.flush();
     if (encoderError) throw encoderError;
@@ -326,7 +353,7 @@ async function encodeVideo({ MB, videoTrack, renderer, output, encoderConfig, vi
         });
         const keyFrame = timestamp - lastKeyFrame >= KEYFRAME_INTERVAL_US;
         if (keyFrame) lastKeyFrame = timestamp;
-        encoder.encode(frame, { keyFrame });
+        encoder.encode(frame, encodeOptions(encoderConfig, keyFrame));
         frame.close();
         lastTimestamp = timestamp;
         frames += 1;
@@ -357,7 +384,7 @@ export async function checkHardwareEncoder(metadata) {
   const output = getHDR10OutputDimensions(metadata);
   if (!output.width || !output.height) return false;
   try {
-    await testEncoder(encoderConfigFor(output, metadata.frameRate));
+    await selectEncoderConfig(output, metadata.frameRate);
     return true;
   } catch (error) {
     console.info("Hardware HEVC Main 10 encoding is unavailable.", error);
@@ -384,8 +411,7 @@ export async function processHDR10Fast({
   if (!output.width || !output.height) throw new FastPathUnavailableError("Unknown video dimensions.");
 
   onStatus("Checking the hardware HEVC Main 10 encoder");
-  const encoderConfig = encoderConfigFor(output, metadata.frameRate);
-  await testEncoder(encoderConfig);
+  const encoderConfig = await selectEncoderConfig(output, metadata.frameRate);
   throwIfAborted(signal);
 
   const MB = await loadMediabunny();

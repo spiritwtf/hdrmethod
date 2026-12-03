@@ -20,7 +20,7 @@ Used when the browser can decode the source with WebCodecs and has a 10-bit HEVC
 
 - Demuxing, decoding and MP4 muxing: [Mediabunny](https://mediabunny.dev) (vendored in `js/vendor/`).
 - Color conversion: a WebGL2 shader (`js/webgl-hdr.js`) performs BT.1886 linearization, BT.709→BT.2020 primaries conversion, peak scaling, PQ encoding and limited-range BT.2020 YCbCr, and packs the result directly as `I420P10`.
-- Encoding: WebCodecs `VideoEncoder` with `hvc1.2.4.*` (Main 10). The encoder is self-tested with one frame before use.
+- Encoding: WebCodecs `VideoEncoder` with `hvc1.2.4.*` (Main 10). It uses constant QP 26 where the browser supports it (about 11 Mbps at 1080p30), so quality does not depend on how a given GPU interprets a bitrate target, and variable bitrate otherwise. The encoder is self-tested with one frame before use.
 - Color signaling: the encoder's SPS VUI and `hvcC` record are rewritten (`js/hevc-vui.js`) so the stream itself carries BT.2020 / PQ / BT.2020-NCL / limited range, independent of what the hardware encoder writes.
 - Audio: copied when MP4-compatible (AAC, MP3, AC-3, E-AC-3), otherwise transcoded to AAC.
 
@@ -32,7 +32,7 @@ Used when hardware encoding is not available, when the browser cannot decode the
 
 - `@ffmpeg/ffmpeg` 0.12.15 (vendored) with the multithreaded `@ffmpeg/core-mt` 0.12.10, downloaded from jsDelivr with unpkg as a fallback.
 - Color conversion uses a 65³ 3D LUT generated in JavaScript (`js/hdr-lut.js`) with the same math as the shader, applied with tetrahedral interpolation in 16-bit RGB. This is about 5× faster than a floating-point `zscale` chain and matches it within about one 10-bit code value.
-- `libx265` (`ultrafast`, CRF 18, Main 10) with explicit, conservative thread counts. FFmpeg.wasm's automatic thread selection can deadlock, so threads are capped deliberately.
+- `libx265` (`ultrafast`, CRF 12, Main 10, `hdr10-opt`) with explicit, conservative thread counts. In FFmpeg.wasm this matches the quality of `medium` at CRF 18 in about 40% of the time, at a somewhat higher bitrate. FFmpeg.wasm's automatic thread selection can deadlock, so threads are capped deliberately.
 - A watchdog reports a stalled encoder instead of hanging forever.
 
 Typical speed: a 10-second 1080p30 clip converts in about 13 seconds on a modern desktop CPU.
