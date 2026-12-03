@@ -16,7 +16,7 @@ A static, browser-based BT.709 SDR to 10-bit HEVC Main 10 HDR10-compatible conve
 
 ### 1. Hardware engine (default when available)
 
-Used when the browser can decode the source with WebCodecs and has a 10-bit HEVC hardware encoder (typically Chrome / Edge on Windows, macOS and Android with a recent GPU; Safari on Apple silicon).
+Used when the browser can decode the source with WebCodecs and has a 10-bit HEVC hardware encoder (typically current Chrome or Edge with a recent GPU and graphics acceleration enabled; support in other browsers varies). If it is not used, the page shows the reason.
 
 - Demuxing, decoding and MP4 muxing: [Mediabunny](https://mediabunny.dev) (vendored in `js/vendor/`).
 - Color conversion: a WebGL2 shader (`js/webgl-hdr.js`) performs BT.1886 linearization, BT.709→BT.2020 primaries conversion, peak scaling, PQ encoding and limited-range BT.2020 YCbCr, and packs the result directly as `I420P10`.
