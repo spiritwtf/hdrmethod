@@ -1,23 +1,28 @@
-import { getFFmpeg } from "./ffmpeg.js";
+// Compatibility path: FFmpeg.wasm (zscale + libx265). Used when the browser
+// has no hardware HEVC Main 10 encoder or cannot decode the source itself.
 
-const BASE_PEAK_NITS = 100;
-const MAX_PEAK_NITS = 1000;
+import {
+  ConversionCanceledError,
+  MAX_FFMPEG_INPUT_BYTES,
+  getHDR10OutputDimensions,
+  peakNitsFor,
+  throwIfAborted,
+} from "./hdr-common.js";
+import {
+  getFFmpeg,
+  mountInputFile,
+  releaseInputFile,
+  terminateFFmpeg,
+} from "./ffmpeg.js";
+import { buildHDRCube } from "./hdr-lut.js";
+
+export { getHDR10OutputDimensions };
+
 const MAX_LOG_LINES = 80;
-const X265_AUTO_THREAD_PIXEL_RATE_LIMIT = 180_000_000;
+const MAX_COPY_BYTES = 512 * 1024 * 1024;
+const STALL_TIMEOUT_MS = 90_000;
 const MP4_COPY_AUDIO_CODECS = new Set(["aac", "mp3", "alac", "ac3", "eac3"]);
-
-export function getHDR10OutputDimensions({ width, height }) {
-  const maxWidth = width >= height ? 1920 : 1080;
-  const maxHeight = width >= height ? 1080 : 1920;
-  if (width <= maxWidth && height <= maxHeight) return { width, height, downscaled: false };
-
-  const scale = Math.min(maxWidth / width, maxHeight / height);
-  return {
-    width: Math.max(2, Math.floor((width * scale) / 2) * 2),
-    height: Math.max(2, Math.floor((height * scale) / 2) * 2),
-    downscaled: true,
-  };
-}
+const SD_MATRICES = new Set(["bt470bg", "smpte170m"]);
 
 export async function verifyHDR10Output(ffmpeg, outputName) {
   const verificationFile = "hdr-verify.json";
@@ -33,11 +38,7 @@ export async function verifyHDR10Output(ffmpeg, outputName) {
     ]);
     outputMetadata = JSON.parse(new TextDecoder().decode(await ffmpeg.readFile(verificationFile)));
   } finally {
-    try {
-      await ffmpeg.deleteFile(verificationFile);
-    } catch {
-      // The temporary verification file may not exist if ffprobe failed.
-    }
+    await ffmpeg.deleteFile(verificationFile).catch(() => {});
   }
   const outputVideo = outputMetadata.streams?.[0];
   const rawBitDepth = outputVideo?.bits_per_raw_sample;
@@ -58,94 +59,73 @@ export async function verifyHDR10Output(ffmpeg, outputName) {
   }
 }
 
-function conversionFilter(intensity, assumeBT709Input, outputDimensions) {
-  const strength = Math.min(100, Math.max(0, Number(intensity))) / 100;
-  const peakNits = Math.round(BASE_PEAK_NITS + (MAX_PEAK_NITS - BASE_PEAK_NITS) * strength);
-  const inputColorAssumption = assumeBT709Input
-    ? "primariesin=bt709:transferin=bt709:matrixin=bt709:"
-    : "";
+function inputMatrix(metadata, assumeBT709) {
+  // Matches what browsers do for the GPU path: BT.601 for tagged or untagged
+  // SD video, BT.709 otherwise.
+  if (!assumeBT709 && SD_MATRICES.has(metadata.colorSpace)) return "smpte170m";
+  if (!assumeBT709 && metadata.colorSpace === "unknown" && metadata.codedHeight && metadata.codedHeight < 720) {
+    return "smpte170m";
+  }
+  return "bt709";
+}
+
+function conversionFilter(metadata, output, assumeBT709, cubePath) {
+  const quarterTurn = metadata.rotation === 90 || metadata.rotation === 270;
+  const rotatedWidth = quarterTurn ? metadata.codedHeight : metadata.codedWidth;
+  const rotatedHeight = quarterTurn ? metadata.codedWidth : metadata.codedHeight;
+  const anamorphic = rotatedWidth && rotatedHeight
+    && (rotatedWidth !== metadata.width || rotatedHeight !== metadata.height);
+  const resize = output.downscaled || anamorphic;
   return [
-    ...(outputDimensions.downscaled
-      ? [`scale=${outputDimensions.width}:${outputDimensions.height}:flags=lanczos`]
-      : []),
-    `zscale=${inputColorAssumption}transfer=linear:matrix=gbr:npl=100`,
+    ...(!resize && output.cropped ? [`crop=${output.width}:${output.height}:0:0`] : []),
+    // YUV → 16-bit R'G'B' (and resize, when needed) in one swscale pass.
+    `scale=${resize ? `${output.width}:${output.height}:` : ""}in_color_matrix=${inputMatrix(metadata, assumeBT709)}`
+      + ":flags=bicubic+accurate_rnd+full_chroma_int",
     "format=gbrp16le",
-    `zscale=primaries=bt2020:transfer=smpte2084:matrix=bt2020nc:range=limited:npl=${peakNits}`,
+    `lut3d=file=${cubePath}:interp=tetrahedral`,
+    "scale=out_color_matrix=bt2020:out_range=tv:flags=bicubic+accurate_rnd",
     "format=yuv420p10le",
+    "setsar=1",
   ].join(",");
 }
 
-function progressFromLog(message, duration) {
-  if (!duration || !Number.isFinite(duration) || typeof message !== "string") return null;
-  const match = /^out_time=(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/.exec(message.trim());
-  if (!match) return null;
-  const time = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
-  if (!Number.isFinite(time) || time < 0) return null;
-  return Math.min(0.999, time / duration);
-}
-
-function encodingError(error, logs) {
-  const details = logs.filter((line) => line && line !== "Aborted()").slice(-5).join(" ").trim();
-  if (/memory access out of bounds|out of memory|aborted\s*\(\s*oom\s*\)/i.test(`${error.message} ${details}`)) {
-    return new Error(
-      "FFmpeg ran out of browser memory. Try a shorter, lower-resolution, or lower-frame-rate video, and close other tabs.",
-    );
-  }
-  return new Error(`The local HDR10 encode failed.${details ? ` ${details}` : ` ${error.message}`}`);
-}
-
-async function encodeWithFFmpeg(ffmpeg, args, duration, onProgress) {
-  const logs = [];
-  const logListener = ({ message }) => {
-    if (!message) return;
-    logs.push(message);
-    if (logs.length > MAX_LOG_LINES) logs.shift();
-    const ratio = progressFromLog(message, duration);
-    if (ratio !== null) onProgress({ ratio });
+// FFmpeg.wasm has a fixed pool of 32 threads. Automatic thread counts (decoder
+// threads, x265 "pools=auto", several frame threads) can exceed it on
+// many-core CPUs and deadlock, so every count is explicit and small.
+function threadArguments() {
+  const cores = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 16));
+  return {
+    pre: ["-threads", "1", "-filter_threads", String(Math.min(4, Math.max(1, cores - 1)))],
+    x265: `pools=${Math.min(6, Math.max(1, cores - 1))}:frame-threads=1`,
   };
-  ffmpeg.on("log", logListener);
-  try {
-    const code = await ffmpeg.exec(args);
-    return { code, logs };
-  } catch (error) {
-    throw encodingError(error, logs);
-  } finally {
-    ffmpeg.off("log", logListener);
-  }
 }
 
-function encodingArguments({
-  inputName,
-  outputName,
-  intensity,
-  forceColorMetadata,
-  audioCodec,
-  metadata,
-  outputDimensions,
-}) {
-  const pixelRate = outputDimensions.width * outputDimensions.height * (metadata.frameRate || 30);
-  const highPixelRate = pixelRate >= X265_AUTO_THREAD_PIXEL_RATE_LIMIT;
-  const x265Threads = highPixelRate
-    ? "pools=2:frame-threads=1"
-    : "pools=auto:frame-threads=2";
+function audioCodecFor(metadata) {
+  const sourceAudio = metadata.audio || [];
+  return sourceAudio.some((stream) => !MP4_COPY_AUDIO_CODECS.has(stream.codec))
+    ? "aac"
+    : "copy";
+}
+
+function encodingArguments({ inputPath, outputName, metadata, output, assumeBT709, cubePath }) {
+  const threads = threadArguments();
+  const audioCodec = audioCodecFor(metadata);
   return [
     "-hide_banner",
     "-loglevel", "error",
-    ...(highPixelRate ? ["-threads", "1"] : []),
-    "-filter_threads", "1",
-    "-i", inputName,
+    ...threads.pre,
+    "-i", inputPath,
     "-map", "0:v:0",
     "-map", "0:a?",
     "-map_metadata", "0",
-    "-map_chapters", "0",
-    "-vf", conversionFilter(intensity, forceColorMetadata, outputDimensions),
+    "-vf", conversionFilter(metadata, output, assumeBT709, cubePath),
     "-fps_mode", "passthrough",
     "-c:v", "libx265",
-    "-preset", "medium",
+    "-preset", "ultrafast",
     "-crf", "18",
     "-profile:v", "main10",
     "-pix_fmt", "yuv420p10le",
-    "-x265-params", `hdr10=1:hdr10-opt=1:${x265Threads}:log-level=error`,
+    "-x265-params", `hdr10=1:hdr10-opt=1:${threads.x265}:log-level=error`,
     "-color_primaries", "bt2020",
     "-color_trc", "smpte2084",
     "-colorspace", "bt2020nc",
@@ -153,6 +133,7 @@ function encodingArguments({
     "-tag:v", "hvc1",
     "-c:a", audioCodec,
     ...(audioCodec === "aac" ? ["-b:a", "192k"] : []),
+    "-max_muxing_queue_size", "4096",
     "-movflags", "+faststart+write_colr",
     "-progress", "pipe:1",
     "-stats_period", "0.5",
@@ -160,69 +141,132 @@ function encodingArguments({
   ];
 }
 
-function audioCodecFor(metadata) {
-  const sourceAudio = metadata.audio || [];
-  return sourceAudio.some((stream) => !MP4_COPY_AUDIO_CODECS.has(stream.codec_name))
-    ? "aac"
-    : "copy";
+function progressFromLog(message, duration) {
+  if (!duration || !Number.isFinite(duration) || typeof message !== "string") return null;
+  const match = /^out_time=(-?\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/.exec(message.trim());
+  if (!match) return null;
+  const time = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  if (!Number.isFinite(time) || time < 0) return null;
+  return Math.min(0.99, time / duration);
 }
 
-export async function processHDR10({
-  inputName,
-  outputName,
+function encodingError(error, logs) {
+  const details = logs
+    .filter((line) => line && line !== "Aborted()" && !/^[a-z_]+=/.test(line))
+    .slice(-5)
+    .join(" ")
+    .trim();
+  const text = `${error?.message || error} ${details}`;
+  if (/memory access out of bounds|out of memory|aborted\s*\(\s*oom\s*\)|Cannot enlarge memory|RangeError/i.test(text)) {
+    return new Error(
+      "Your browser ran out of memory while converting. Try a shorter or lower-resolution clip and close other tabs.",
+    );
+  }
+  if (/Decoder .* not found|Could not find codec parameters|Invalid data found when processing input|moov atom not found/i.test(text)) {
+    return new Error("This video file could not be decoded. It may be damaged or use a codec this browser's FFmpeg build cannot read.");
+  }
+  return new Error(`The local HDR10 encode failed.${details ? ` ${details}` : ` ${error?.message || error}`}`);
+}
+
+export async function processHDR10FFmpeg({
+  file,
   metadata,
   intensity,
   forceColorMetadata = false,
-  fileSize,
   onProgress = () => {},
   onStatus = () => {},
   signal,
 }) {
-  if (signal?.aborted) throw new Error("Video processing was canceled.");
+  throwIfAborted(signal);
   if (!metadata?.isSDR && !forceColorMetadata) {
-    throw new Error("Only BT.709 SDR input can be converted to HDR10.");
+    throw new Error("Only SDR input can be converted to HDR10 unless force processing is enabled.");
   }
-  if (
-    !Number.isInteger(metadata?.width)
-    || metadata.width <= 0
-    || metadata.width % 2 !== 0
-    || !Number.isInteger(metadata.height)
-    || metadata.height <= 0
-    || metadata.height % 2 !== 0
-  ) {
-    throw new Error("10-bit 4:2:0 HEVC requires even dimensions. This converter will not resize the source video.");
+  if (file.size > MAX_FFMPEG_INPUT_BYTES) {
+    throw new Error("This file is larger than the 1 GiB limit of the compatibility encoder. Try a smaller video or a browser with hardware HEVC encoding (Chrome or Edge on a desktop).");
   }
-  const outputDimensions = getHDR10OutputDimensions(metadata);
-  if (fileSize > 512 * 1024 * 1024) {
-    throw new Error("This file exceeds the HDR10 path's 512 MiB memory limit.");
-  }
+  const output = getHDR10OutputDimensions(metadata);
+  if (!output.width || !output.height) throw new Error("The video dimensions are unknown, so it cannot be converted.");
 
-  const ffmpeg = await getFFmpeg();
-  if (signal?.aborted) throw new Error("Video processing was canceled.");
-  onStatus("Converting BT.709 SDR to 10-bit BT.2020/PQ and encoding with x265");
-  await ffmpeg.deleteFile(outputName).catch(() => {});
+  const ffmpeg = await getFFmpeg({ onStatus, requireMultithread: true });
+  throwIfAborted(signal);
+  const outputName = "hdr-output.mp4";
+  const cubePath = "/hdr10.cube";
+  const inputName = `source.${(file.name.match(/\.([a-z0-9]{1,8})$/i)?.[1] || "bin").toLowerCase()}`;
+  let input = null;
+  let stalled = false;
+  let watchdog = null;
+  const onAbort = () => terminateFFmpeg();
+  signal?.addEventListener("abort", onAbort, { once: true });
 
-  const baseArgs = encodingArguments({
-    inputName,
-    outputName,
-    intensity,
-    forceColorMetadata: forceColorMetadata || metadata.colorMetadataInferred,
-    audioCodec: audioCodecFor(metadata),
-    metadata,
-    outputDimensions,
-  });
-  const result = await encodeWithFFmpeg(ffmpeg, baseArgs, metadata.duration, onProgress);
-  if (signal?.aborted) throw new Error("Video processing was canceled.");
-  if (result.code !== 0) {
-    throw encodingError(new Error(`FFmpeg exited with code ${result.code}.`), result.logs);
-  }
+  try {
+    input = await mountInputFile(ffmpeg, file, inputName, MAX_COPY_BYTES);
+    throwIfAborted(signal);
+    await ffmpeg.deleteFile(outputName).catch(() => {});
+    await ffmpeg.writeFile(cubePath, new TextEncoder().encode(buildHDRCube(peakNitsFor(intensity))));
+    throwIfAborted(signal);
+    onStatus("Converting to 10-bit BT.2020/PQ and encoding with x265 on the CPU");
 
-  if (signal?.aborted) throw new Error("Video processing was canceled.");
-  onStatus("Verifying 10-bit HEVC Main 10 and HDR color signaling");
-  await verifyHDR10Output(ffmpeg, outputName);
-  const output = await ffmpeg.readFile(outputName);
-  if (!(output instanceof Uint8Array) || output.byteLength === 0) {
-    throw new Error("The HDR10 encoder produced an empty output file.");
+    const args = encodingArguments({
+      inputPath: input.inputPath,
+      outputName,
+      metadata,
+      output,
+      assumeBT709: forceColorMetadata || !metadata.isSDR,
+      cubePath,
+    });
+    const logs = [];
+    let lastActivity = Date.now();
+    const logListener = ({ message }) => {
+      if (!message) return;
+      lastActivity = Date.now();
+      logs.push(message);
+      if (logs.length > MAX_LOG_LINES) logs.shift();
+      const ratio = progressFromLog(message, metadata.duration);
+      if (ratio !== null) onProgress({ ratio });
+    };
+    ffmpeg.on("log", logListener);
+    // -progress prints every 0.5 s; long silence means FFmpeg.wasm deadlocked.
+    const stallPromise = new Promise((_, reject) => {
+      watchdog = setInterval(() => {
+        if (Date.now() - lastActivity < STALL_TIMEOUT_MS) return;
+        stalled = true;
+        reject(new Error("The CPU encoder stopped responding. Reload the page and try again, or try a shorter clip."));
+      }, 5000);
+    });
+    let code;
+    try {
+      code = await Promise.race([ffmpeg.exec(args), stallPromise]);
+    } catch (error) {
+      throwIfAborted(signal);
+      if (stalled) throw error;
+      throw encodingError(error, logs);
+    } finally {
+      clearInterval(watchdog);
+      ffmpeg.off("log", logListener);
+    }
+    throwIfAborted(signal);
+    if (code !== 0) throw encodingError(new Error(`FFmpeg exited with code ${code}.`), logs);
+
+    onStatus("Verifying 10-bit HEVC Main 10 and HDR colour signaling");
+    await verifyHDR10Output(ffmpeg, outputName);
+    const result = await ffmpeg.readFile(outputName);
+    if (!(result instanceof Uint8Array) || result.byteLength === 0) {
+      throw new Error("The HDR10 encoder produced an empty output file.");
+    }
+    onProgress({ ratio: 1 });
+    return result;
+  } catch (error) {
+    if (signal?.aborted) throw new ConversionCanceledError();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    // Always release the worker: it frees the WebAssembly heap (output file,
+    // decoder buffers) and recovers from any FFmpeg abort.
+    if (!signal?.aborted && !stalled) {
+      await releaseInputFile(ffmpeg, input).catch(() => {});
+      await ffmpeg.deleteFile(outputName).catch(() => {});
+      await ffmpeg.deleteFile(cubePath).catch(() => {});
+    }
+    terminateFFmpeg();
   }
-  return output;
 }

@@ -101,7 +101,7 @@
             <div class="range-ticks" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
           </div>
           <p class="setting-hint">Sets the nominal HDR peak from 100 to 1000 nits. Even at 0%, SDR is converted to 10-bit BT.2020 / PQ.</p>
-          <p class="setting-hint">Uses multithreaded FFmpeg.wasm and libx265. Your browser must support service workers and cross-origin isolation; the first visit may reload once.</p>
+          <p class="setting-hint">Uses your GPU's hardware HEVC encoder when available, otherwise multithreaded FFmpeg.wasm and libx265 on the CPU. The first visit may reload once.</p>
         </div>
 
         <div class="card preview-card">

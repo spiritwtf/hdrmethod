@@ -1,3 +1,10 @@
+// Starts the app immediately, then tries to enable cross-origin isolation in
+// the background. Isolation is optional: it only lets the FFmpeg fallback use
+// its multithreaded core. If the browser blocks service workers (in-app
+// browsers, private windows), everything still works.
+
+const RELOAD_KEY = "hdr-patcher-coi-reload";
+
 function withTimeout(promise, milliseconds) {
   let timer;
   return Promise.race([
@@ -8,14 +15,36 @@ function withTimeout(promise, milliseconds) {
   ]).finally(() => clearTimeout(timer));
 }
 
+function userHasStarted() {
+  const fileRow = document.querySelector("#file-row");
+  return Boolean(fileRow && !fileRow.classList.contains("hidden"));
+}
+
+function readReloadFlag() {
+  try {
+    return sessionStorage.getItem(RELOAD_KEY);
+  } catch {
+    return "done";
+  }
+}
+
+function writeReloadFlag(value) {
+  try {
+    if (value === null) sessionStorage.removeItem(RELOAD_KEY);
+    else sessionStorage.setItem(RELOAD_KEY, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function enableCrossOriginIsolation() {
   if (globalThis.crossOriginIsolated) {
-    sessionStorage.removeItem("hdr-patcher-coi-reload");
+    writeReloadFlag(null);
     return;
   }
-  if (!("serviceWorker" in navigator)) return;
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
 
-  const reloadKey = "hdr-patcher-coi-reload";
   try {
     await withTimeout(
       navigator.serviceWorker.register(new URL("../coi-serviceworker.js", import.meta.url), {
@@ -24,19 +53,23 @@ async function enableCrossOriginIsolation() {
       10000,
     );
     await withTimeout(navigator.serviceWorker.ready, 10000);
-    if (!globalThis.crossOriginIsolated && sessionStorage.getItem(reloadKey) !== "done") {
-      sessionStorage.setItem(reloadKey, "done");
-      location.reload();
+    // Reload once so the page is served with isolation headers, but never
+    // while the user is already working with a video, and never in a loop.
+    if (!globalThis.crossOriginIsolated && readReloadFlag() !== "done" && !userHasStarted()) {
+      if (writeReloadFlag("done")) location.reload();
     }
   } catch (error) {
-    console.error("Could not enable cross-origin isolation for the multithreaded FFmpeg core.", error);
+    console.info("Cross-origin isolation is unavailable; the single-threaded encoder will be used if needed.", error);
   }
 }
 
 import("./app.js").catch((error) => {
   console.error("The application could not start.", error);
+  const toast = document.querySelector("#toast");
+  if (toast) {
+    toast.textContent = "This browser is too old to run the converter. Update it or open the page in Chrome, Edge, Safari or Firefox.";
+    toast.classList.remove("hidden");
+  }
 });
 
-enableCrossOriginIsolation().catch((error) => {
-  console.error("Cross-origin isolation setup failed.", error);
-});
+enableCrossOriginIsolation().catch(() => {});

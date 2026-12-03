@@ -1,6 +1,14 @@
-import { getFFmpeg, terminateFFmpeg } from "./ffmpeg.js";
-import { analyzeVideo, mountInputFile, releaseInputFile, verifyDecoder } from "./video-analyzer.js";
-import { getHDR10OutputDimensions, processHDR10 } from "./hdr-processor.js";
+import { canUseMultithreadCore, terminateFFmpeg } from "./ffmpeg.js";
+import { analyzeVideo } from "./video-analyzer.js";
+import { processHDR10FFmpeg } from "./hdr-processor.js";
+import {
+  FastPathUnavailableError,
+  checkHardwareEncoder,
+  disableFastPath,
+  fastPathApisAvailable,
+  processHDR10Fast,
+} from "./fast-processor.js";
+import { MAX_INPUT_BYTES, getHDR10OutputDimensions, isCancelError } from "./hdr-common.js";
 import {
   formatBytes,
   formatDuration,
@@ -62,10 +70,8 @@ const metadataElements = {
 
 const state = {
   file: null,
-  sourceName: null,
-  inputName: null,
-  inputMounted: false,
   metadata: null,
+  hardwareReady: null,
   sourceUrl: null,
   outputUrl: null,
   busy: false,
@@ -148,33 +154,40 @@ function setBusy(busy) {
   }
 }
 
+function hasSupportedDimensions(metadata) {
+  return Number.isFinite(metadata?.width)
+    && metadata.width >= 16
+    && Number.isFinite(metadata?.height)
+    && metadata.height >= 16;
+}
+
 function isConvertible() {
-  const { width, height } = state.metadata || {};
   return Boolean(
     state.file
     && state.metadata
     && (state.metadata.isSDR || elements.forceProcess.checked)
-    && Number.isInteger(width)
-    && width > 0
-    && width % 2 === 0
-    && Number.isInteger(height)
-    && height > 0
-    && height % 2 === 0,
+    && hasSupportedDimensions(state.metadata)
+    && plannedEngine(state.metadata) !== "none",
   );
 }
 
-function hasSupportedDimensions(metadata) {
-  return Number.isInteger(metadata.width)
-    && metadata.width > 0
-    && metadata.width % 2 === 0
-    && Number.isInteger(metadata.height)
-    && metadata.height > 0
-    && metadata.height % 2 === 0;
+// `?engine=ffmpeg` forces the FFmpeg encoder (for troubleshooting).
+const forceFFmpegEngine = new URLSearchParams(location.search).get("engine") === "ffmpeg";
+
+function hardwarePathLikely(metadata) {
+  return Boolean(
+    !forceFFmpegEngine
+    && metadata?.source === "mediabunny"
+    && metadata.browserCanDecode
+    && state.hardwareReady !== false
+    && fastPathApisAvailable(),
+  );
 }
 
-function safeInputName(file) {
-  const extension = file.name.match(/\.([a-z0-9]{1,8})$/i)?.[1]?.toLowerCase() || "bin";
-  return `source.${extension}`;
+/** "hardware", "cpu", or "none" when this browser has no usable encoder. */
+function plannedEngine(metadata) {
+  if (hardwarePathLikely(metadata)) return "hardware";
+  return canUseMultithreadCore() ? "cpu" : "none";
 }
 
 function clearOutput() {
@@ -199,9 +212,16 @@ function updateCompatibilityState() {
   if (!metadata) return;
   elements.compatibilityNotice.classList.add("hidden");
   elements.compatibilityNotice.textContent = "";
+  const engine = plannedEngine(metadata);
   if (!hasSupportedDimensions(metadata)) {
     elements.compatibilityNotice.textContent =
-      "This video needs known, even dimensions for 10-bit 4:2:0 HEVC. The converter will not resize the source video.";
+      "The video dimensions could not be read, so this file cannot be converted.";
+    elements.compatibilityNotice.classList.remove("hidden");
+  } else if (engine === "none") {
+    elements.compatibilityNotice.textContent =
+      "This browser can't convert videos: it has no hardware HEVC Main 10 encoder and blocks the CPU encoder. "
+      + "This is common in TikTok, Instagram and Discord in-app browsers and in private windows. "
+      + "Open this page directly in Chrome, Edge or Safari.";
     elements.compatibilityNotice.classList.remove("hidden");
   } else if (!metadata.isSDR && elements.forceProcess.checked) {
     elements.compatibilityNotice.textContent =
@@ -209,11 +229,11 @@ function updateCompatibilityState() {
     elements.compatibilityNotice.classList.remove("hidden");
   } else if (!metadata.isSDR) {
     elements.compatibilityNotice.textContent =
-      "This video is HDR already, uses an unsupported color space, or has incomplete SDR metadata. Enable force processing only if you know the source is SDR.";
+      "This video is already HDR (PQ, HLG or 10-bit BT.2020). Enable force processing only if you know the source is SDR.";
     elements.compatibilityNotice.classList.remove("hidden");
   } else if (metadata.colorMetadataInferred) {
     elements.compatibilityNotice.textContent =
-      "The file has BT.709 matrix metadata but omits primaries and transfer tags. Those missing tags are treated as BT.709 SDR; confirm this matches the source.";
+      "Some color tags are missing from this file (common for screen recordings and edited exports). It will be treated as standard BT.709 SDR.";
     elements.compatibilityNotice.classList.remove("hidden");
   }
   if (hasSupportedDimensions(metadata)) {
@@ -231,19 +251,30 @@ function updateCompatibilityState() {
   elements.startButton.disabled = state.busy || !isConvertible();
   if (state.busy) return;
   if (!isConvertible()) {
-    setStatus(!hasSupportedDimensions(metadata) ? "Unsupported dimensions" : "Unsupported input");
-    elements.processMessage.textContent = !hasSupportedDimensions(metadata)
-      ? "10-bit 4:2:0 HEVC requires known, even video dimensions; the source will not be resized."
-      : "Only BT.709 SDR input can be converted unless force processing is enabled.";
+    if (!hasSupportedDimensions(metadata)) {
+      setStatus("Unsupported dimensions");
+      elements.processMessage.textContent = "The video dimensions could not be read from this file.";
+    } else if (engine === "none") {
+      setStatus("Browser not supported");
+      elements.processMessage.textContent = "Open this page in Chrome, Edge or Safari (not inside another app) to convert.";
+    } else {
+      setStatus("Unsupported input");
+      elements.processMessage.textContent = "This video is already HDR. Enable force processing to convert it anyway.";
+    }
   } else {
     const outputDimensions = getHDR10OutputDimensions(metadata);
     setStatus(metadata.isSDR ? "Ready to convert" : "Ready to force convert");
     const messages = [];
     if (!metadata.isSDR) {
       messages.push("Forced conversion will interpret the source color metadata as BT.709 SDR.");
-    } else {
-      messages.push("Ready to convert locally with zscale and the multithreaded libx265 Main 10 encoder.");
     }
+    messages.push(engine === "hardware"
+      ? "Your GPU's hardware HEVC Main 10 encoder will be used for fast conversion."
+      : forceFFmpegEngine
+        ? "The CPU encoder was requested with ?engine=ffmpeg, so x265 will run on the CPU (slower)."
+        : state.hardwareReady === false || !fastPathApisAvailable()
+        ? "This browser has no hardware HEVC Main 10 encoder, so the x265 encoder will run on the CPU (slower)."
+        : "The browser can't decode this file format itself, so the x265 encoder will run on the CPU (slower).");
     if (outputDimensions.downscaled) {
       messages.push(
         `The source will be downscaled to ${outputDimensions.width} × ${outputDimensions.height} (1080p maximum).`,
@@ -259,10 +290,8 @@ function clearFileState() {
   elements.forceProcess.checked = false;
   elements.forceProcess.disabled = true;
   state.file = null;
-  state.sourceName = null;
   state.metadata = null;
-  state.inputName = null;
-  state.inputMounted = false;
+  state.hardwareReady = null;
   elements.fileInput.value = "";
   elements.fileRow.classList.add("hidden");
   elements.infoCard.classList.add("hidden");
@@ -294,42 +323,43 @@ async function selectFile(file) {
     showToast("Choose a non-empty video file (MP4, MKV, MOV, WEBM, or another FFmpeg-readable format).");
     return;
   }
-  if (file.size > 512 * 1024 * 1024) {
-    showToast("This file exceeds the HDR10 path's 512 MiB memory limit. Try a smaller video.");
+  if (file.size > MAX_INPUT_BYTES) {
+    showToast("This file is larger than 2 GiB. Try a shorter or smaller video.");
     return;
   }
 
   clearFileState();
   const generation = ++state.generation;
   state.file = file;
-  state.sourceName = safeInputName(file);
   state.sourceUrl = URL.createObjectURL(file);
   elements.fileName.textContent = file.name;
   elements.fileSize.textContent = formatBytes(file.size);
   elements.fileRow.classList.remove("hidden");
   elements.infoCard.classList.remove("hidden");
-  elements.analysisStatus.textContent = "LOADING FFMPEG";
+  elements.analysisStatus.textContent = "ANALYZING LOCALLY";
   elements.originalPreview.src = state.sourceUrl;
   elements.previewEmpty.classList.add("hidden");
   elements.playToggle.disabled = false;
   elements.playToggle.innerHTML = '<span aria-hidden="true">▶</span> Play video';
   elements.startButton.disabled = true;
-  elements.processMessage.textContent = "Loading the multithreaded FFmpeg engine, then analyzing the video locally.";
+  elements.processMessage.textContent = "Reading the video's details locally.";
   setIndeterminateProgress();
-  setStatus("Loading FFmpeg", "active");
+  setStatus("Analyzing video", "active");
   setBusy(true);
 
   try {
-    await getFFmpeg();
+    const metadata = await analyzeVideo(file, {
+      onStatus: (message) => {
+        if (generation !== state.generation) return;
+        elements.processMessage.textContent = message;
+      },
+    });
     if (generation !== state.generation) return;
-    elements.analysisStatus.textContent = "ANALYZING LOCALLY";
-    setStatus("Analyzing video", "active");
-    const mountedInput = await mountInputFile(file, state.sourceName);
-    state.inputName = mountedInput.inputPath;
-    state.inputMounted = mountedInput.mounted;
-    if (generation !== state.generation) return;
-    const metadata = await analyzeVideo(file, state.inputName);
-    if (generation !== state.generation) return;
+    if (hardwarePathLikely(metadata)) {
+      elements.processMessage.textContent = "Checking for a hardware HEVC Main 10 encoder.";
+      state.hardwareReady = await checkHardwareEncoder(metadata);
+      if (generation !== state.generation) return;
+    }
     state.metadata = metadata;
     renderMetadata(metadata);
     const outputDimensions = getHDR10OutputDimensions(metadata);
@@ -351,30 +381,58 @@ async function selectFile(file) {
     showToast(error.message);
   } finally {
     if (generation === state.generation) {
-      if (state.inputName) {
-        try {
-          await releaseInputFile(state.inputName, state.inputMounted);
-        } catch (error) {
-          console.warn("Could not release the analyzed input file.", error);
-          terminateFFmpeg();
-        }
-        state.inputName = null;
-        state.inputMounted = false;
-      }
       setBusy(false);
       if (state.metadata) updateCompatibilityState();
     }
   }
 }
 
+async function convert({ file, metadata, intensity, forceColorMetadata, signal, generation }) {
+  const isCurrent = () => generation === state.generation;
+  const onStatus = (message) => {
+    if (isCurrent()) elements.processMessage.textContent = message;
+  };
+  const onProgress = ({ ratio }) => {
+    if (!isCurrent() || ratio === null || !(ratio >= 0 && ratio <= 1)) return;
+    elements.progressFill.classList.remove("indeterminate");
+    setProgress(ratio * 100);
+  };
+
+  if (hardwarePathLikely(metadata)) {
+    try {
+      setStatus("Processing HDR10 video (hardware)", "active");
+      const output = await processHDR10Fast({ file, metadata, intensity, signal, onStatus, onProgress });
+      return { output, engine: "hardware" };
+    } catch (error) {
+      if (isCancelError(error) || signal.aborted || !isCurrent()) throw error;
+      console.warn("Hardware conversion is unavailable; switching to the FFmpeg encoder.", error);
+      if (error instanceof FastPathUnavailableError && /encoder/i.test(error.message)) {
+        disableFastPath(error.message);
+      }
+      clearIndeterminateProgress();
+      setIndeterminateProgress();
+      onStatus("Hardware encoding is not available for this video, so the FFmpeg encoder is taking over.");
+    }
+  }
+
+  setStatus("Processing HDR10 video", "active");
+  const output = await processHDR10FFmpeg({
+    file,
+    metadata,
+    intensity,
+    forceColorMetadata,
+    signal,
+    onStatus,
+    onProgress,
+  });
+  return { output, engine: "ffmpeg" };
+}
+
 async function startProcessing() {
   if (state.busy || !isConvertible()) return;
   const generation = ++state.generation;
   const file = state.file;
-  let inputName = null;
-  let inputMounted = false;
   const metadata = state.metadata;
-  const outputName = "hdr-output.mp4";
   const intensity = Number(elements.intensity.value);
   const abortController = new AbortController();
   state.processingAbortController = abortController;
@@ -382,50 +440,18 @@ async function startProcessing() {
   setBusy(true);
   setIndeterminateProgress();
   setStatus("Preparing HDR10 conversion", "active");
-  elements.processMessage.textContent = "Preparing the local multithreaded FFmpeg encoder.";
+  elements.processMessage.textContent = "Preparing the local encoder.";
 
   try {
-    await getFFmpeg();
-    if (generation !== state.generation) return;
-    const mountedInput = await mountInputFile(file, state.sourceName);
-    inputName = mountedInput.inputPath;
-    inputMounted = mountedInput.mounted;
-    state.inputName = inputName;
-    state.inputMounted = inputMounted;
-    if (generation !== state.generation) return;
-    setStatus("Verifying video decoder", "active");
-    elements.processMessage.textContent = "Decoding a source frame to confirm this build can read the video codec.";
-    await verifyDecoder(inputName);
-    if (generation !== state.generation) return;
-
-    setStatus("Processing HDR10 video", "active");
-    elements.processMessage.textContent = "Processing locally with zscale and the multithreaded libx265 encoder.";
-    const output = await processHDR10({
-      inputName,
-      outputName,
+    const { output, engine } = await convert({
+      file,
       metadata,
       intensity,
       forceColorMetadata: elements.forceProcess.checked,
-      fileSize: file.size,
       signal: abortController.signal,
-      onStatus: (message) => {
-        if (generation !== state.generation) return;
-        elements.processMessage.textContent = message;
-      },
-      onProgress: ({ ratio }) => {
-        if (generation !== state.generation) return;
-        if (ratio !== null && ratio >= 0 && ratio <= 1) {
-          clearIndeterminateProgress();
-          setProgress(ratio * 100);
-        }
-      },
+      generation,
     });
     if (generation !== state.generation) return;
-    terminateFFmpeg();
-    inputName = null;
-    inputMounted = false;
-    state.inputName = null;
-    state.inputMounted = false;
     setStatus("Finalizing output", "active");
     state.outputUrl = URL.createObjectURL(new Blob([output], { type: "video/mp4" }));
     const outputFilename = `${safeOutputBaseName(file.name)}_HDR10.mp4`;
@@ -447,65 +473,38 @@ async function startProcessing() {
     setProgress(100);
     setStatus("Completed", "success");
     elements.processMessage.textContent =
-      `Finished in ${formatDuration((Date.now() - state.startedAt) / 1000)}. Verified as 10-bit HEVC Main 10 with BT.2020/PQ signaling; mastering-display metadata is not synthesized.`;
+      `Finished in ${formatDuration((Date.now() - state.startedAt) / 1000)}${engine === "hardware" ? " with hardware encoding" : ""}. Verified as 10-bit HEVC Main 10 with BT.2020/PQ signaling; mastering-display metadata is not synthesized.`;
     elements.elapsedTime.textContent = formatDuration((Date.now() - state.startedAt) / 1000);
     elements.playToggle.disabled = false;
     elements.exportCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
     openSupportDialog();
   } catch (error) {
-    if (generation !== state.generation) return;
-    const message = error.message;
-    const runtimeUnavailable = /cross-origin isolated|SharedArrayBuffer|service worker/i.test(message);
-    setStatus(runtimeUnavailable ? "HDR10 unavailable" : "Conversion failed");
-    if (runtimeUnavailable) {
-      elements.compatibilityNotice.textContent = message;
-      elements.compatibilityNotice.classList.remove("hidden");
-    }
+    if (generation !== state.generation || isCancelError(error)) return;
+    console.error("HDR10 conversion failed.", error);
+    const message = error?.message || String(error);
+    setStatus("Conversion failed");
+    clearIndeterminateProgress();
     elements.processMessage.textContent = message;
     showToast(message);
   } finally {
     if (generation === state.generation) {
-      if (inputName) await cleanupFFmpegFiles(inputName, inputMounted, outputName);
       setBusy(false);
       state.processingAbortController = null;
     }
   }
 }
 
-async function cleanupFFmpegFiles(inputName, inputMounted, outputName) {
-  try {
-    const ffmpeg = await getFFmpeg();
-    await releaseInputFile(inputName, inputMounted);
-    state.inputName = null;
-    state.inputMounted = false;
-    for (const filename of [outputName, "probe.json", "hdr-verify.json"]) {
-      try {
-        await ffmpeg.deleteFile(filename);
-      } catch {
-        // A missing file is already clean.
-      }
-    }
-  } catch (error) {
-    console.warn("Could not clean up temporary FFmpeg files.", error);
-    terminateFFmpeg();
-    state.inputName = null;
-    state.inputMounted = false;
-  }
-}
-
-async function cancelProcessing() {
+function cancelProcessing() {
   if (!state.busy) return;
   state.generation += 1;
   state.processingAbortController?.abort();
   setBusy(false);
   terminateFFmpeg();
   state.processingAbortController = null;
-  state.inputName = null;
-  state.inputMounted = false;
   clearIndeterminateProgress();
   setProgress(0);
   setStatus("Canceled");
-  elements.processMessage.textContent = "Processing was canceled and the FFmpeg worker was terminated. Start again to retry.";
+  elements.processMessage.textContent = "Processing was canceled. Start again to retry.";
   elements.elapsedTime.textContent = "00:00";
 }
 

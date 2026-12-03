@@ -1,22 +1,51 @@
 # HDR Patcher
 
-A static, browser-based BT.709 SDR-to-10-bit HEVC Main 10 HDR10-compatible converter. FFmpeg.wasm performs the conversion locally; video and output bytes are never sent to a server. The site has no analytics or tracking scripts.
+A static, browser-based BT.709 SDR to 10-bit HEVC Main 10 HDR10-compatible converter. Everything runs locally in the browser tab; video and output bytes are never sent to a server. The site has no analytics or tracking scripts.
 
 ## Features
 
 - Drag-and-drop or file-picker input, local preview, metadata analysis and decoder checks.
-- Warns and blocks already-HDR, unsupported, or insufficiently tagged input by default; an explicit force-processing checkbox can override color metadata detection when the user knows the source is SDR.
+- Warns about and blocks already-HDR input by default; the force-processing checkbox overrides color-metadata detection when the user knows the source is SDR. Untagged files are treated as BT.709 SDR with a notice instead of being refused.
 - Adjustable 0–100 nominal HDR peak target, from 100 to 1000 nits. A setting of 0 still converts the pixels to BT.2020/PQ.
-- `zscale` pixel conversion through a 16-bit linear-light intermediate, then 10-bit 4:2:0 HEVC Main 10 encoding with `libx265`.
-- x265 quality encoding (`medium`, CRF 18); sources above 1080p are warned and automatically downscaled to a 1080p maximum while preserving aspect ratio and frame rate.
-- Output verification checks the HEVC Main 10 profile, 10-bit pixel format, and BT.2020/PQ color signaling before enabling download.
-- Real FFmpeg progress when available, cancel by terminating the worker, before/after wipe comparison and local Blob download.
+- Two conversion engines, chosen automatically (see below), with the same color math and verified output.
+- Sources above 1920×1080 (or 1080×1920 portrait) are downscaled to fit, preserving aspect ratio, rotation and frame rate. Odd dimensions are cropped by one pixel for 4:2:0.
+- Output verification checks HEVC Main 10, 10-bit 4:2:0, and BT.2020 / SMPTE ST 2084 / limited-range signaling before enabling download.
+- Live progress, cancel at any time, before/after wipe comparison and local Blob download.
+
+## Conversion engines
+
+### 1. Hardware engine (default when available)
+
+Used when the browser can decode the source with WebCodecs and has a 10-bit HEVC hardware encoder (typically Chrome / Edge on Windows, macOS and Android with a recent GPU; Safari on Apple silicon).
+
+- Demuxing, decoding and MP4 muxing: [Mediabunny](https://mediabunny.dev) (vendored in `js/vendor/`).
+- Color conversion: a WebGL2 shader (`js/webgl-hdr.js`) performs BT.1886 linearization, BT.709→BT.2020 primaries conversion, peak scaling, PQ encoding and limited-range BT.2020 YCbCr, and packs the result directly as `I420P10`.
+- Encoding: WebCodecs `VideoEncoder` with `hvc1.2.4.*` (Main 10). The encoder is self-tested with one frame before use.
+- Color signaling: the encoder's SPS VUI and `hvcC` record are rewritten (`js/hevc-vui.js`) so the stream itself carries BT.2020 / PQ / BT.2020-NCL / limited range, independent of what the hardware encoder writes.
+- Audio: copied when MP4-compatible (AAC, MP3, AC-3, E-AC-3), otherwise transcoded to AAC.
+
+Typical speed: a 10-second 1080p30 clip converts in about 3 seconds.
+
+### 2. CPU engine (fallback)
+
+Used when hardware encoding is not available, when the browser cannot decode the source format (e.g. AVI), or if the hardware engine fails mid-run.
+
+- `@ffmpeg/ffmpeg` 0.12.15 (vendored) with the multithreaded `@ffmpeg/core-mt` 0.12.10, downloaded from jsDelivr with unpkg as a fallback.
+- Color conversion uses a 65³ 3D LUT generated in JavaScript (`js/hdr-lut.js`) with the same math as the shader, applied with tetrahedral interpolation in 16-bit RGB. This is about 5× faster than a floating-point `zscale` chain and matches it within about one 10-bit code value.
+- `libx265` (`ultrafast`, CRF 18, Main 10) with explicit, conservative thread counts. FFmpeg.wasm's automatic thread selection can deadlock, so threads are capped deliberately.
+- A watchdog reports a stalled encoder instead of hanging forever.
+
+Typical speed: a 10-second 1080p30 clip converts in about 13 seconds on a modern desktop CPU.
+
+The CPU engine requires `SharedArrayBuffer` (cross-origin isolation). libx265 does not work reliably in the single-threaded FFmpeg.wasm core, so browsers that cannot provide cross-origin isolation (most in-app browsers such as Instagram, TikTok or KakaoTalk, and some private windows) can only use the hardware engine. If neither engine is available, the page explains this and suggests opening the site in Chrome, Edge or Safari.
+
+Append `?engine=ffmpeg` to the URL to force the CPU engine for testing.
 
 ## Technology
 
-- HTML, CSS and native JavaScript modules; no frontend framework or application server.
-- `@ffmpeg/ffmpeg` 0.12.15 and `@ffmpeg/core-mt` 0.12.10 from version-pinned jsDelivr URLs.
-- WebAssembly, Web Workers and SharedArrayBuffer. A local service worker adds COOP/COEP response headers so the static GitHub Pages site can run the multithreaded core.
+- HTML, CSS and native JavaScript modules; no frontend framework, build step or application server.
+- WebCodecs, WebGL2, WebAssembly, Web Workers and SharedArrayBuffer.
+- A local service worker (`coi-serviceworker.js`) adds COOP/COEP headers to same-origin responses so the static site can be cross-origin isolated for the CPU engine. It is optional: if service workers are unavailable, the hardware engine still works.
 
 ## Run locally
 
@@ -26,40 +55,52 @@ Serve the project directory over HTTP; ES modules and service workers do not wor
 python -m http.server 8000
 ```
 
-Open `http://localhost:8000` in a browser with service workers enabled. The site registers `coi-serviceworker.js` and reloads once to enable cross-origin isolation. If your local server or browser blocks service workers, the multithreaded encoder cannot start. The first run downloads pinned FFmpeg assets; browser caching may allow later use offline, but offline availability is not guaranteed.
+Open `http://localhost:8000`. On the first visit the page may reload once to enable cross-origin isolation.
 
 ## GitHub Pages deployment
 
 No build command, backend, or GitHub Actions workflow is required. Push the project files with `index.html` at the repository root, then open **Settings → Pages** and choose **Deploy from a branch**, the `main` branch, and `/(root)`.
 
-The app's service worker adds `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` to same-origin responses, which GitHub Pages cannot configure directly. Keep relative asset paths so the worker scope also works under a repository subpath. First load may reload once; verify that `crossOriginIsolated` is true in the browser console before testing conversion. See [GITHUB_PAGES_DEPLOY.txt](./GITHUB_PAGES_DEPLOY.txt) for deployment checks.
+GitHub Pages cannot set COOP/COEP headers, so the service worker provides them. Keep relative asset paths so the worker scope also works under a repository subpath. After deploying, `crossOriginIsolated` should be `true` in the browser console after the first reload.
 
 The navigation GitHub links point to https://github.com/spiritwtf/hdrmethod.
 
-## FFmpeg.wasm HDR pipeline
+## HDR pipeline
 
-By default, the app accepts BT.709 SDR input only. The optional force-processing checkbox bypasses color metadata classification and explicitly interprets the input primaries, transfer and matrix as BT.709; it cannot bypass decoder, file-size or even-dimension requirements. Forcing actual HDR or other color formats can produce incorrect color and brightness. Sources exceeding 1920×1080 landscape or 1080×1920 portrait dimensions are warned about and scaled to fit those limits, preserving aspect ratio and frame rate. `zscale` linearizes the source at a 100-nit reference, converts to BT.2020/PQ, and writes `yuv420p10le`; the intensity control sets the nominal peak from 100 to 1000 nits. A 16-bit intermediate is used because float `lutrgb` processing exceeds the tested WASM core's memory/format limits. The filter worker count is limited to one for reliable zscale operation. x265 normally uses its automatic thread pool, but outputs at or above 180 megapixels per second use a two-thread pool and one frame thread, with decoding limited to one thread, to reduce peak memory. The MP4 output is tagged as BT.2020, SMPTE ST 2084, limited-range and `hvc1`, then checked with FFprobe.
+By default, the app accepts BT.709 (or BT.601) SDR input. The force-processing checkbox bypasses color-metadata classification and interprets the source as BT.709 SDR; forcing actual HDR or other color formats produces incorrect color and brightness.
 
-This is a pixel conversion, not metadata-only tagging. It cannot restore detail absent from the source. Mastering-display and content-light metadata are not synthesized because they cannot be accurately inferred from an SDR file; output is therefore described as HDR10-compatible rather than claiming source mastering metadata.
+Both engines apply the same transform per pixel:
+
+1. Decode limited-range YCbCr to R'G'B' using the source matrix (BT.709 or BT.601).
+2. Linearize with the BT.1886 (gamma 2.4) EOTF, with SDR reference white at 100 nits.
+3. Convert BT.709 primaries to BT.2020.
+4. Scale so that SDR white maps to the selected peak (100 + 900 × intensity nits).
+5. Encode with the SMPTE ST 2084 (PQ) inverse EOTF and convert to limited-range BT.2020 non-constant-luminance YCbCr, 10-bit 4:2:0.
+
+This is a pixel conversion, not metadata-only tagging. It cannot restore detail absent from the source. Mastering-display and content-light metadata are not synthesized because they cannot be accurately inferred from an SDR file, so the output is described as HDR10-compatible.
 
 ## Formats and compatibility
 
-The file picker highlights MP4, MKV, MOV and WEBM, but compatibility depends on demuxers and decoders in the pinned FFmpeg core. The app probes the file and attempts to decode a frame; filename extensions do not establish codec support. Inputs must be BT.709 SDR and have even dimensions for 4:2:0 output. Sources above 1080p are resized as described above; lower-resolution input is not resized. Browser preview support is separate from FFmpeg support.
-
-Use a current desktop browser with WebAssembly threads, SharedArrayBuffer, service workers and cross-origin isolation enabled. The page must be served from HTTPS or localhost. This path does not require WebGPU or a browser HEVC encoder.
+The file picker highlights MP4, MKV, MOV and WEBM. The hardware engine handles any container and codec that Mediabunny can demux and the browser can decode (typically H.264, HEVC, VP8, VP9 and AV1). Anything else goes through the CPU engine and FFmpeg's demuxers and decoders. Browser preview support is separate from conversion support.
 
 ## Large videos, cancellation and memory
 
-Input files are limited to 512 MiB. The multithreaded core uses a 1 GiB shared WebAssembly memory, and the decoded/filter/encoded data needs additional browser memory. Large or long clips may fail even below the file-size limit. Close memory-heavy tabs and use shorter clips if allocation fails. Cancel terminates the FFmpeg worker and clears its in-memory filesystem.
+- Input files are limited to 2 GiB on the hardware engine and 1 GiB on the CPU engine.
+- The hardware engine streams frames, so memory use is mostly the encoded output.
+- The CPU engine mounts the input with WorkerFS where possible. Its 1 GiB WebAssembly memory still bounds long or high-bitrate clips.
+- Cancel stops decoding and encoding immediately. On the CPU engine it also terminates the FFmpeg worker and clears its in-memory filesystem.
 
 ## Privacy
 
-Input is mounted through FFmpeg WorkerFS when available; otherwise files up to 512 MiB are copied into browser memory. Output is created as a local Blob and downloaded through a Blob URL. User video and output bytes are never uploaded. The FFmpeg core and JavaScript are downloaded from jsDelivr. No analytics, ad trackers or cloud encoding APIs are included.
+Output is created as a local Blob and downloaded through a Blob URL. User video and output bytes are never uploaded. The FFmpeg core is downloaded from jsDelivr (or unpkg) only when the CPU engine is needed. No analytics, ad trackers or cloud encoding APIs are included.
 
 ## Scope and limitations
 
 - One conversion mode: BT.709 SDR to BT.2020/PQ HDR.
-- Only the first video stream and audio streams are selected. MP4-compatible audio is copied; other audio codecs are automatically transcoded to AAC. Subtitles and auxiliary streams are not preserved.
+- Only the first video stream is converted. All audio tracks are kept (copied or transcoded to AAC). Subtitles and auxiliary streams are not preserved.
 - Conversion is lossy; bit-exact source preservation is not possible.
-- GitHub Pages' multithread path depends on service-worker support and third-party CDN CORS availability.
-- The app verifies 10-bit HEVC and BT.2020/PQ signaling, but does not invent mastering-display or content-light metadata.
+- In-app browsers without hardware HEVC encoding cannot convert; the page tells the user to open it in a full browser.
+
+## Third-party code
+
+See [js/vendor/README.md](./js/vendor/README.md).
